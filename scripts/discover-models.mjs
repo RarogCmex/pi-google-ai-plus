@@ -60,7 +60,9 @@ function readPoolKeys() {
 function builtInGoogleIds() {
   const candidates = [
     process.env.PI_AI_CATALOG,
+    // Локально пакеты симлинкованы внутрь pi-coding-agent, в CI npm хоистит их.
     join(process.cwd(), "node_modules", "@earendil-works", "pi-coding-agent", "node_modules", "@earendil-works", "pi-ai", "dist", "providers", "data", "google.json"),
+    join(process.cwd(), "node_modules", "@earendil-works", "pi-ai", "dist", "providers", "data", "google.json"),
   ].filter(Boolean);
   for (const candidate of candidates) {
     if (!existsSync(candidate)) continue;

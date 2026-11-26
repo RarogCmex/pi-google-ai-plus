@@ -16,7 +16,7 @@
  * Требует `node scripts/link-pi.mjs` (как и весь typecheck).
  */
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -60,11 +60,22 @@ for (const [providerId, entry] of loaded.providers) {
 }
 
 // ── 1b. Живой каталог pi подтверждает: карточки gemini-4-* на месте ─────────
+// Путь к `pi-ai` зависит от установки: локально пакеты симлинкованы внутрь
+// `pi-coding-agent`, в CI npm хоистит их в корень `node_modules`. Перебираем
+// оба и падаем только если каталога нет нигде — иначе тест «зеленел» бы там,
+// где проверить нечего.
 {
-  const catalog = piRequire("./node_modules/@earendil-works/pi-ai/dist/providers/data/google.json") as Record<
-    string,
-    Record<string, { id: string; type?: string; thinkingLevelMap?: Record<string, string | null> }>
-  >;
+  const catalog = (() => {
+    const candidates = [
+      join("node_modules", "@earendil-works", "pi-coding-agent", "node_modules", "@earendil-works", "pi-ai", "dist", "providers", "data", "google.json"),
+      join("node_modules", "@earendil-works", "pi-ai", "dist", "providers", "data", "google.json"),
+    ];
+    for (const candidate of candidates) {
+      if (!existsSync(candidate)) continue;
+      return JSON.parse(readFileSync(candidate, "utf8"));
+    }
+    throw new Error(`каталог pi-ai не найден ни по одному пути: ${candidates.join(", ")}`);
+  })() as Record<string, Record<string, { id: string; type?: string; thinkingLevelMap?: Record<string, string | null> }>>;
   const chat = catalog["google-generative-ai"] ?? {};
   const ids = new Set(Object.values(chat).map((m) => m.id));
   for (const id of ["gemini-4-hydrogen", "gemini-4-neon", "gemini-4-carbon", "gemini-4-argon"]) {
