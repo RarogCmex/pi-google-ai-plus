@@ -1933,8 +1933,4 @@ export default function piGoogleAiPlus(pi: ExtensionAPI): void {
     handler: runRoot,
   };
   pi.registerCommand("google-ai-plus", rootCommand);
-  // Короткий алиас: рука помнит `/google-plus` с первого дня, и ломать её ради
-  // переименования репозитория незачем. Внутри pi имени соцсети нет, так что
-  // коллизии, ради которой добавлено `ai`, здесь не существует.
-  if (typeof pi.registerCommand === "function") pi.registerCommand("google-plus", rootCommand);
 }
