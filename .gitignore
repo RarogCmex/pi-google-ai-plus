@@ -19,7 +19,7 @@ npm-debug.log*
 *.swo
 
 # Test temp dirs
-/tmp/pi-google-plus-*/
+/tmp/pi-google-ai-plus-*/
 
 # Generated acceptance/A-B artifacts (never commit proxy/credential material)
 test-results/
