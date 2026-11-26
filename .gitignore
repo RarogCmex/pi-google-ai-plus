@@ -1,0 +1,34 @@
+subprojects/
+node_modules/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Logs
+*.log
+npm-debug.log*
+
+# Local pi state (never commit keys)
+.pi/
+
+# Editor
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Test temp dirs
+/tmp/pi-google-plus-*/
+
+# Generated acceptance/A-B artifacts (never commit proxy/credential material)
+test-results/
+
+# local working notes (wayfinder tickets, probes) — never published
+.scratch/
+
+# Secrets: никогда, ни в каком виде (ключи живут в ~/.pi/agent/google-keys.json)
+secret.env
+*keys*.json.bak-*
+google-keys.json
+google-proxies.json

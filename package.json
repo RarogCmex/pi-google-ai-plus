@@ -1,0 +1,62 @@
+{
+  "name": "@rarogcmex/pi-google-ai-plus",
+  "version": "0.1.0",
+  "description": "Pi extension that upgrades the built-in google (Gemini) provider in place: free-tier key pools with rotation, geo-aware proxy ring, model access oracle and transport diagnostics",
+  "type": "module",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/RarogCmex/pi-google-ai-plus.git"
+  },
+  "bugs": {
+    "url": "https://github.com/RarogCmex/pi-google-ai-plus/issues"
+  },
+  "homepage": "https://github.com/RarogCmex/pi-google-ai-plus#readme",
+  "keywords": [
+    "pi-package",
+    "pi-extension",
+    "google",
+    "gemini",
+    "free-tier",
+    "key-rotation",
+    "proxy-pool"
+  ],
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "files": [
+    "extensions/",
+    "overrides/",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "test": "node scripts/run-tests.mjs",
+    "typecheck": "tsc -p tsconfig.typecheck.json",
+    "check": "npm run typecheck && npm test",
+    "acceptance:proxy-pool": "node scripts/proxy-pool-acceptance.mjs",
+    "acceptance:agent-dir": "node scripts/agent-dir-acceptance.mjs",
+    "discover": "node scripts/discover-models.mjs",
+    "proxies:audit": "node scripts/proxy-pool-audit.mjs audit",
+    "proxies:providers": "node scripts/proxy-pool-audit.mjs providers",
+    "proxies:add": "node scripts/proxy-pool-audit.mjs add",
+    "proxies:prune": "node scripts/proxy-pool-audit.mjs prune",
+    "proxies:normalize": "node scripts/proxy-pool-audit.mjs normalize",
+    "keys:auth-check": "node scripts/keys-audit.mjs",
+    "keys:cleanup-dead": "node scripts/keys-audit.mjs --write"
+  },
+  "pi": {
+    "extensions": [
+      "extensions/pi-google-ai-plus.ts"
+    ]
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*"
+  },
+  "devDependencies": {
+    "undici": "^8.10.2"
+  },
+  "publishConfig": {
+    "access": "public"
+  }
+}
