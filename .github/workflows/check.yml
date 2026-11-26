@@ -12,9 +12,14 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "22.19"
-      - name: link pi types
-        run: node scripts/link-pi.mjs
+      # Типы pi не ставятся как обычная зависимость: плагин грузится pi, который
+      # алиасит `@earendil-works/*` на свои копии. Для CI ставим pi локально и
+      # линкуем её пакеты (link-pi.mjs умеет это через PI_ROOT).
+      - name: install pi for types
+        run: npm install --no-save --no-audit --no-fund @earendil-works/pi-coding-agent
+      # link-pi.mjs только для локальной машины: в CI пакет уже лежит в
+      # node_modules, а undici приходит хоистед вместе с ним.
       - name: typecheck
-        run: npx --yes typescript@5 tsc -p tsconfig.typecheck.json
+        run: npx --yes -p typescript@5 tsc -p tsconfig.typecheck.json
       - name: tests
         run: node scripts/run-tests.mjs
