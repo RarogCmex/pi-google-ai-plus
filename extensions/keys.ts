@@ -302,6 +302,17 @@ export const DEFAULT_MAX_ROTATION_ATTEMPTS = 8;
 /** Верхняя граница `GOOGLE_ROTATION_MAX_ATTEMPTS`: потолок потолка. */
 export const MAX_ROTATION_ATTEMPTS_LIMIT = 64;
 
+/**
+ * Карантин ключа, у проекта которого кончились кредиты (Google 402
+ * `prepayment credits are depleted`). Это не рейт-лимит: `retryDelay` в теле
+ * врёт (2 с), а баланс сам не появится — попытки такого ключа только жгут
+ * время (живой замер 2026-11-27: 18 запросов подряд по ~2,9 с на один проект
+ * без баланса) и сбивают липкий ключ, на котором живёт prompt-кэш. Шесть часов
+ * — компромисс: пополнение баланса обычно ручное, но и «навсегда» ключ не
+ * закапываем.
+ */
+export const BILLING_COOLDOWN_MS = 6 * 60 * 60 * 1000;
+
 /** Разбор `GOOGLE_ROTATION_MAX_ATTEMPTS`: положительное целое 1..64, дефолт 8. */
 export function parseMaxRotationAttempts(raw: string | undefined): number {
   if (raw === undefined || raw.trim() === "") return DEFAULT_MAX_ROTATION_ATTEMPTS;
@@ -407,6 +418,13 @@ interface SharedStateFile {
   dead?: string[];
   /** Кулдауны — TTL-ные: значение это абсолютный дедлайн, просроченные отмирают. */
   cooldownUntil?: Record<string, number>;
+  /**
+   * Липкий ключ (последний доставивший): переносится между процессами, чтобы
+   * после рестарта pi и в дочерних процессах запрос шёл в ТОТ ЖЕ проект
+   * Google. Prompt-кэш Gemini живёт в проекте ключа, поэтому смена ключа =
+   * полный ре-билл промпта (cache miss).
+   */
+  active?: string;
 }
 
 /**
@@ -477,6 +495,11 @@ export class KeyRotator {
       const existing = this.cooldownUntil.get(bucket) ?? 0;
       if (until > existing) this.cooldownUntil.set(bucket, until); // merge по max
     }
+    // Липкость чужая принимается только на пустом месте: свой выбор ключа
+    // этим процессом всегда свежее.
+    if (this.active === undefined && typeof parsed.active === "string" && parsed.active) {
+      this.active = parsed.active;
+    }
   }
 
   /**
@@ -507,7 +530,9 @@ export class KeyRotator {
     }
     const tmp = `${this.sharedPath}.${process.pid}.tmp`;
     try {
-      writeFileSync(tmp, JSON.stringify({ dead: [...dead], cooldownUntil: cooldowns }), { mode: 0o600 });
+      const payload: SharedStateFile = { dead: [...dead], cooldownUntil: cooldowns };
+      if (this.active) payload.active = this.active;
+      writeFileSync(tmp, JSON.stringify(payload), { mode: 0o600 });
       renamePortable(tmp, this.sharedPath);
       try {
         const st = statSync(this.sharedPath);
@@ -590,10 +615,18 @@ export class KeyRotator {
       cooldownUntil[bucket] = until;
     }
     if (dead.length !== (existing.dead ?? []).length) changed = true;
+    // Липкий ключ живёт в том же файле: выбывший из пула не сохраняется,
+    // иначе рестарт pi вернёт липкость к ключу, которого больше нет.
+    const activeRaw = this.active ?? existing.active;
+    const active = typeof activeRaw === "string" && activeRaw && poolSet.has(activeRaw) ? activeRaw : undefined;
+    if ((existing.active ?? undefined) !== active) changed = true;
     if (!changed) return;
     const tmp = `${this.sharedPath}.${process.pid}.tmp`;
     try {
-      writeFileSync(tmp, JSON.stringify({ dead, cooldownUntil }), { mode: 0o600 });
+      const payload: SharedStateFile = { dead, cooldownUntil };
+      if (active) payload.active = active;
+      else if (this.active !== undefined && !poolSet.has(this.active)) this.active = undefined;
+      writeFileSync(tmp, JSON.stringify(payload), { mode: 0o600 });
       renamePortable(tmp, this.sharedPath);
       // Содержимое мы только что записали сами — сольём оставленное в память,
       // иначе обновлённый штамп заставит mergeShared пропустить чтение.
@@ -707,6 +740,21 @@ export class KeyRotator {
     this.persistShared(now);
   }
 
+  /**
+   * 402 / «prepayment credits are depleted»: кредиты проекта исчерпаны.
+   * Ключ не мёртв (после пополнения заработает), но на `BILLING_COOLDOWN_MS`
+   * выводится из ротации целиком — кредиты проекта общие для всех моделей,
+   * поэтому бакет глобальный, без капа рейт-лимита (`MAX_ROTATION_COOLDOWN_MS`
+   * тут не применяется: 5 минут ожидания — это 18 бесполезных попыток).
+   * Липкость с него снимается: иначе следующий запрос снова тянется к проекту
+   * без баланса и теряет кэш.
+   */
+  markBillingExhausted(key: string, now: number = Date.now()): void {
+    this.cooldownUntil.set(key, now + BILLING_COOLDOWN_MS);
+    if (this.active === key) this.active = undefined;
+    this.persistShared(now);
+  }
+
   /** 401/403: ключ мёртв до конца сессии (для всех моделей — аккаунтный уровень). */
   // `now` опционален для обратной совместимости (тесты, старые вызовы).
   markDead(key: string, now: number = Date.now()): void {
@@ -727,6 +775,10 @@ export class KeyRotator {
     this.active = key;
     this.cooldownUntil.delete(key);
     if (model) this.cooldownUntil.delete(this.bucket(key, model));
+    // Липкость нужна другим процессам сразу: следующий запрос из дочернего
+    // процесса пойдёт в тот же проект Google, а не в случайный из кольца
+    // (иначе prompt-кэш Gemini теряется — см. `SharedStateFile.active`).
+    this.persistShared(Date.now());
   }
 
   /** Статус заданных ключей (для команды); только маскированные ключи. */

@@ -49,7 +49,7 @@ import { createRequire } from "node:module";
 import { type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { agentFile, applyFiles, loadState, loadDiscoveryReport, rollbackFiles, writeDiscovered, modelsJsonPath, stateFilePath } from "./store.ts";
 import { parseModelsResponse, classifyDiscovery, isAddableFamily, isChatModel } from "./discovery.ts";
-import { KeyPool, KeyRotator, maskKey, DEFAULT_KEYS_FILE_NAME, interpolateEnvValue, parseKeysFileContent, parseMaxRotationAttempts } from "./keys.ts";
+import { KeyPool, KeyRotator, maskKey, BILLING_COOLDOWN_MS, DEFAULT_KEYS_FILE_NAME, interpolateEnvValue, parseKeysFileContent, parseMaxRotationAttempts } from "./keys.ts";
 import {
   DEFAULT_PROXIES_FILE_NAME,
   PROXY_CHECK_CONCURRENCY,
@@ -565,6 +565,15 @@ function ensureTransportInstalled(): void {
             t("rotationDeadKey", { status, key: maskKey(key) }),
             "warning",
           );
+        },
+        onBillingKey: (key: string, status: number) => {
+          const hours = Math.round(BILLING_COOLDOWN_MS / 3_600_000);
+          debug("google-rotation-billing", `у ключа ${maskKey(key)} кончились кредиты (${status})`, {
+            ключ: maskKey(key),
+            статус: status,
+            карантин_ч: hours,
+          });
+          proxyState.notify?.(t("rotationBillingKey", { status, key: maskKey(key), hours }), "warning");
         },
         onExhausted: (info: { attempts: number; status: number }) => {
           debug("google-rotation-exhausted", `${info.attempts} попыток — пул исчерпан`, info);

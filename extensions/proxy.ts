@@ -11,7 +11,7 @@
  *
  * Референс: `research/04-proxy-mechanics.md` (вариант A).
  */
-import { KeyRotator, maskKey, type RotationRequest } from "./keys.ts";
+import { KeyRotator, maskKey, BILLING_COOLDOWN_MS, type RotationRequest } from "./keys.ts";
 import { t } from "./i18n.ts";
 import {
   PROXY_QUARANTINE_MS,
@@ -354,8 +354,15 @@ type RotationAttemptOutcome =
   | { type: "delivered" }
   | { type: "error"; error: unknown };
 
-/** Статусы, при которых ответ буферизуется и ключ может смениться. */
-const ROTATABLE_STATUSES = new Set([429, 401, 403, 400]);
+/**
+ * Статусы, ответ по которым буферизуется ради решения о смене ключа.
+ * `402` — Google отвечает им на исчерпанный prepay-баланс проекта
+ * («prepayment credits are depleted», живая проба 2026-11-27); без него
+ * ответ уходил в пи как успешная доставка и ключ без кредитов оставался
+ * липким — пи ретраил его до 18 раз подряд, а prompt-кэш терялся со сменой
+ * проекта на следующей случайной попытке.
+ */
+const ROTATABLE_STATUSES = new Set([429, 401, 403, 400, 402]);
 
 /**
  * Хендлер одной попытки: ротируемые статусы буферизует (ответ небольшой),
@@ -501,6 +508,8 @@ export interface RotationLayerOptions {
   onSwitch?: (info: { from: string; to: string; status: number }) => void;
   /** Ключ умер 401/403. */
   onDeadKey?: (key: string, status: number) => void;
+  /** У ключа кончились кредиты (402): выведен в карантин на `BILLING_COOLDOWN_MS`. */
+  onBillingKey?: (key: string, status: number) => void;
   /** Ротация исчерпана (два круга или потолок попыток) — отдаём пи настоящий 429. */
   onExhausted?: (info: { attempts: number; status: number }) => void;
   /** Потолок попыток ротации на запрос (по умолчанию 8, см. keys.ts). */
@@ -541,7 +550,7 @@ function concatBytes(chunks: Uint8Array[]): Uint8Array {
 }
 
 export type RotationVerdict =
-  | { kind: "rotate"; reason: "quota" | "key-invalid" | "permission" }
+  | { kind: "rotate"; reason: "quota" | "key-invalid" | "permission" | "billing" }
   | { kind: "stop"; reason: "entitlement" | "geo" | "other" };
 
 /**
@@ -553,11 +562,20 @@ export type RotationVerdict =
  *  - `400 INVALID_ARGUMENT` + «API key not valid» — ключ мёртв (не 401!);
  *  - `400/403` + «User location is not supported» — гео-блок выхода: ключом
  *    не лечится, ответ отдаётся пи, карантин ставит гео-страж;
+ *  - `402` «prepayment credits are depleted» — у проекта ключа кончились
+ *    кредиты: смена ключа лечит (другой проект), но сам ключ бесполезен часами,
+ *    а его `retryDelay` (2 с) относится к рейт-лимиту и здесь врёт — карантин;
  *  - `403 PERMISSION_DENIED` — ключ без доступа к API: смерть ключа.
  */
 export function classifyRotationResponse(status: number, bodyText: string): RotationVerdict {
   const low = bodyText.toLowerCase();
   if (/location is not supported|not available in your country/.test(low)) return { kind: "stop", reason: "geo" };
+  // Биллинг проверяется ДО 429-ветки: у Google это 402, но шлюзы и прокси
+  // иногда переклеивают статус, а текст стабилен — он и решает.
+  if (/prepayment credits are depleted|insufficient credits|billing account is disabled/.test(low)) {
+    return { kind: "rotate", reason: "billing" };
+  }
+  if (status === 402) return { kind: "rotate", reason: "billing" };
   if (status === 429) {
     if (/limit:\s*0\b/.test(low)) return { kind: "stop", reason: "entitlement" };
     return { kind: "rotate", reason: "quota" };
@@ -669,6 +687,19 @@ async function runRotationLoop(
         options.log?.("rotation-stop", `${verdict.reason}: отдаю ${outcome.response.status} без смены ключа`, {});
         deliverBufferedResponse(real, controller, outcome.response);
         return;
+      }
+      if (verdict.reason === "billing") {
+        // Кредиты проекта кончились: ключ выводится из ротации на часы, а не
+        // на `retryDelay` из тела (2 с) — иначе пи получает 402, ретраит и
+        // тратит попытки на тот же оплаченный ноль.
+        options.rotator.markBillingExhausted(key, now());
+        options.onBillingKey?.(key, outcome.response.status);
+        options.log?.(
+          "rotation-billing",
+          `у ключа ${maskKey(key)} исчерпаны кредиты — карантин ${Math.round(BILLING_COOLDOWN_MS / 60_000)} мин`,
+          {},
+        );
+        continue;
       }
       if (verdict.reason === "key-invalid" || verdict.reason === "permission") {
         options.rotator.markDead(key);

@@ -636,6 +636,10 @@ export const MESSAGES = {
     en: "Google {status}: key {key} is dead — excluded from rotation until the end of the session",
     ru: "Google {status}: ключ {key} мёртв — исключён из ротации до конца сессии",
   },
+  rotationBillingKey: {
+    en: "Google {status}: key {key} ran out of credits — parked for {hours} h (top up the project or wait)",
+    ru: "Google {status}: у ключа {key} кончились кредиты — в карантине {hours} ч (пополни проект или подожди)",
+  },
   rotationExhausted: {
     en: "Google {status}: key rotation stopped after {attempts} attempts — returning the error to pi. Pool status: /google-ai-plus keys",
     ru: "Google {status}: ротация ключей остановлена после {attempts} попыток — отдаю ошибку пи. Статус пула: /google-ai-plus keys",

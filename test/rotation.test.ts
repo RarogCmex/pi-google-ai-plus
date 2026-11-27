@@ -16,7 +16,7 @@ import {
   DEFAULT_ROTATION_COOLDOWN_MS,
   MAX_ROTATION_COOLDOWN_MS,
 } from "../extensions/proxy.ts";
-import { KeyRotator, maskKey, DEFAULT_MAX_ROTATION_ATTEMPTS } from "../extensions/keys.ts";
+import { KeyRotator, maskKey, BILLING_COOLDOWN_MS, DEFAULT_MAX_ROTATION_ATTEMPTS } from "../extensions/keys.ts";
 
 /* ── Фейки протокола ундичи ─────────────────────────────────────────────── */
 
@@ -120,6 +120,7 @@ function makeRotation(opts: {
   cooldown?: { defaultCooldownMs?: number; maxCooldownMs?: number; minCooldownMs?: number };
   onSwitch?: (info: { from: string; to: string; status: number }) => void;
   onDeadKey?: (key: string, status: number) => void;
+  onBillingKey?: (key: string, status: number) => void;
   onExhausted?: (info: { attempts: number; status: number }) => void;
   onCooldownWait?: (ms: number) => void;
   onNoRotate?: (info: { status: number; reason: string }) => void;
@@ -135,6 +136,7 @@ function makeRotation(opts: {
     ...opts.cooldown,
     onSwitch: opts.onSwitch,
     onDeadKey: opts.onDeadKey,
+    onBillingKey: opts.onBillingKey,
     onExhausted: opts.onExhausted,
     onCooldownWait: opts.onCooldownWait,
     onNoRotate: opts.onNoRotate,
@@ -349,6 +351,46 @@ function makeRotation(opts: {
   assert.equal(handler.rec.status, 429, "пи видит настоящий 429");
   assert.deepEqual(stops, [{ status: 429, reason: "entitlement" }]);
   assert.equal(rotator.isDead("AIzaSyFAKEpi"), false, "ключ жив — это про модель, не про ключ");
+}
+
+/* ── 5d-2. 402 «prepayment credits are depleted» → ключ в карантин, ротация ── */
+{
+  const billing: Array<{ key: string; status: number }> = [];
+  let clock = 1_000_000;
+  const { rotator, target, rotation } = makeRotation({
+    poolKeys: ["AIzaSyFAKEb"],
+    respond: (key) =>
+      key === "AIzaSyFAKEpi"
+        ? {
+            status: 402,
+            body: '{"error":{"code":402,"message":"Your prepayment credits are depleted. Please go to AI Studio at https://ai.studio/projects to manage your project and billing. Learn more at https://ai.google.dev/gemini-api/docs/billing#prepay. ","status":"RESOURCE_EXHAUSTED"}}',
+          }
+        : { status: 200, body: "ок" },
+    now: () => clock,
+    onBillingKey: (key, status) => billing.push({ key, status }),
+  });
+
+  const handler = makeReceiver();
+  rotation.dispatch({ origin: "https://generativelanguage.googleapis.com", path: "/v1beta/models/gemini-4-neon:streamGenerateContent", headers: { "x-goog-api-key": "AIzaSyFAKEpi" }, body: "{}" }, handler);
+  await flush();
+  assert.equal(target.attempts.length, 2, "проект без кредитов — один переход на живой ключ");
+  assert.equal(target.attempts[1].key, "AIzaSyFAKEb");
+  assert.equal(handler.rec.status, 200);
+  assert.deepEqual(billing, [{ key: "AIzaSyFAKEpi", status: 402 }], "входная точка узнала про карантин");
+  assert.equal(
+    rotator.cooldownLeft("AIzaSyFAKEpi", clock),
+    BILLING_COOLDOWN_MS,
+    "карантин на часы, а не на retryDelay из тела",
+  );
+  assert.equal(rotator.activeKey(), "AIzaSyFAKEb", "липкость на оплаченном ключе");
+
+  // Второй запрос: биллинговый ключ не пробуется вовсе — ни секунды ожидания.
+  const handler2 = makeReceiver();
+  rotation.dispatch({ origin: "https://generativelanguage.googleapis.com", path: "/v1beta/models/gemini-4-neon:streamGenerateContent", headers: { "x-goog-api-key": "AIzaSyFAKEpi" }, body: "{}" }, handler2);
+  await flush();
+  assert.equal(target.attempts.length, 3, "ровно одна новая попытка — сразу оплаченный ключ");
+  assert.equal(target.attempts[2].key, "AIzaSyFAKEb");
+  assert.equal(handler2.rec.status, 200);
 }
 
 /* ── 5d. 400 гео-блок → без ротации, ответ как есть ─────────────────────── */

@@ -19,6 +19,7 @@ import {
   parseKeysFileContent,
   parseMaxRotationAttempts,
   DEFAULT_MAX_ROTATION_ATTEMPTS,
+  BILLING_COOLDOWN_MS,
   MAX_ROTATION_ATTEMPTS_LIMIT,
   DEFAULT_KEYS_FILE_NAME,
   type RotationPick,
@@ -542,7 +543,6 @@ function keys(pick: RotationPick): string | undefined {
 }
 
 // ── Тикет 26: разделяемое состояние ротатора между процессами ───────────────
-
 // 26.1. Мёртвый ключ одного процесса виден другому; без TTL (финал и между запусками).
 {
   const d = freshDir("shared-1");
@@ -624,7 +624,51 @@ function keys(pick: RotationPick): string | undefined {
   assert.ok(r.isDead("AIzaSyFAKEkept"), "оставшийся в пуле мёртвый распознан");
 }
 
-console.log("keys: все проверки прошли");
+// 26.6. Биллинговый карантин (402): глобальный бакет на часы, кап рейт-лимита не применяется,
+// липкость с ключа снимается, чтобы запрос не возвращался к проекту без кредитов.
+{
+  const d = freshDir("shared-6");
+  const file = join(d, "state.json");
+  const a = new KeyRotator({ random: () => 0 });
+  const b = new KeyRotator({ random: () => 0 });
+  a.attachSharedState(file);
+  b.attachSharedState(file);
+  a.markDelivered("AIzaSyFAKEpi");
+  assert.equal(a.activeKey(), "AIzaSyFAKEpi");
+  a.markBillingExhausted("AIzaSyFAKEpi", 1_000);
+  assert.equal(a.activeKey(), undefined, "липкость снята — иначе кэш снова потеряется");
+  assert.equal(a.cooldownLeft("AIzaSyFAKEpi", 1_000), BILLING_COOLDOWN_MS, "глобальный карантин на часы");
+  assert.equal(
+    a.cooldownLeft("AIzaSyFAKEpi", 1_000, "gemini-4-neon"),
+    BILLING_COOLDOWN_MS,
+    "карантин действует и по модели — кредиты у проекта общие",
+  );
+  b.beginRequest("AIzaSyFAKEpi", 2_000);
+  assert.ok(b.cooldownLeft("AIzaSyFAKEpi", 2_000) > BILLING_COOLDOWN_MS - 2_000, "другой процесс видит карантин");
+  // Карантин истекает вместе с TTL — ключ не «мёртв» навсегда.
+  const after = 1_000 + BILLING_COOLDOWN_MS + 1;
+  assert.equal(a.cooldownLeft("AIzaSyFAKEpi", after), 0, "TTL истёк — ключ вернулся в ротацию");
+  assert.equal(a.isDead("AIzaSyFAKEpi"), false, "это не смерть ключа");
+}
+
+// 26.7. Липкий ключ переносится между процессами: рестарт pi не теряет
+// prompt-кэш Gemini, который живёт в проекте ключа.
+{
+  const d = freshDir("shared-7");
+  const file = join(d, "state.json");
+  const a = new KeyRotator({ random: () => 0 });
+  const b = new KeyRotator({ random: () => 0 });
+  a.attachSharedState(file);
+  b.attachSharedState(file);
+  a.markDelivered("AIzaSyFAKEb");
+  a.markRateLimited("AIzaSyFAKEx", 5_000, 0); // заставляем записать файл
+  b.beginRequest("AIzaSyFAKEpi", 1_000);
+  assert.equal(b.activeKey(), "AIzaSyFAKEb", "новый процесс подхватил липкий ключ");
+  // Свой выбор свежее чужого: локальная доставка не перезатирается файлом.
+  b.markDelivered("AIzaSyFAKEpi");
+  b.beginRequest("AIzaSyFAKEpi", 2_000);
+  assert.equal(b.activeKey(), "AIzaSyFAKEpi", "локальный выбор не перебит файлом");
+}
 
 // 22.6. statusFor с моделью показывает модельный бакет; без — как раньше.
 {
@@ -635,4 +679,4 @@ console.log("keys: все проверки прошли");
   assert.equal(r.statusFor(["AIzaSyFAKEpi"], 1_000, "minimaxai/minimax-m3")[0].state, "ready");
   assert.equal(r.statusFor(["AIzaSyFAKEpi"], 1_000)[0].state, "ready", "без модели — готов");
 }
-
+console.log("keys: все проверки прошли");

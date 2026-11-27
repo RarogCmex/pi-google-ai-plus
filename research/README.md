@@ -8,3 +8,5 @@
 | `01-pi-google-surface-2026-11-26.md` | поверхность pi 1.6.1: как устроен встроенный провайдер `google`, где ключ, что уже умеет адаптер |
 | `02-google-error-dialect-2026-11-26.md` | диалект ошибок Google: 429/400/403/503 и как их различать по телу |
 | `03-free-tier-access-2026-11-26.md` | матрица доступа к моделям на свободных ключах, гео-блок, поведение прокси |
+| `04-free-tier-limits-and-aq-keys-2026-11-27.md` | лимиты free tier и ключи формата `AQ.` (Auth keys) |
+| `05-prompt-cache-and-billing-2026-11-27.md` | prompt-кэш Gemini: почему pi пишет «Cache miss: N tokens re-billed», правило 2050 токенов, 402 «prepayment credits are depleted» и смена ключа как потеря кэша |
