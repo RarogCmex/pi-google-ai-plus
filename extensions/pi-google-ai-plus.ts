@@ -95,6 +95,7 @@ import { t } from "./i18n.ts";
 import { completeArgs, formatCommandLine, googleAiPlusArgSuggestions, googleAiPlusCommands, setDynamicPinIds } from "./commands.ts";
 import {
   isGeoBlockedBody,
+  isOurDispatcher,
   parseProxyUrl,
   ensureDispatcherInstalled,
   isProxyConnectError,
@@ -555,6 +556,34 @@ function resolvePiUndici(): { undici?: any; error?: string } {
   return { error: t("proxyUndiciNotFound", { bases: candidates.join(", ") || t("basesNone") }) };
 }
 
+/** Транспорт активен по конфигурации (пул/прокси/ротация ключей). */
+function transportExpected(): boolean {
+  return proxyPoolActive() || !!proxyState.url || keyPool.hasSource();
+}
+
+/**
+ * Гард против `/reload`: пи перезагружает расширения, но подмена глобального
+ * диспетчера может не переехать в новое состояние runtime. Тогда обычные ходы
+ * ещё идут (транспорт берётся из старой сборки), а отдельные пути — компакция со
+ * своей авторизацией `_getSummarizationRequestAuth` — уходят **напрямую** и
+ * получают `400 User location is not supported` с российского IP.
+ *
+ * Живой случай 2026-11-28: после `/reload` компакция упала гео-блоком, файл
+ * состояния пула не обновлялся (гео-страж не в цепочке), полный перезапуск пи
+ * починил. Проверка дешёвая (флаг на объекте диспетчера), поэтому стоит в
+ * каждом `session_start`.
+ */
+function verifyTransportInstalled(): boolean {
+  if (proxyState.installError || !transportExpected()) return false;
+  const { undici } = resolvePiUndici();
+  if (!undici) return false;
+  if (isOurDispatcher(undici.getGlobalDispatcher())) return false;
+  ensureTransportInstalled();
+  const repaired = isOurDispatcher(undici.getGlobalDispatcher());
+  debug("proxy-reinstalled", repaired ? "диспетчер был не наш — переустановлен" : "переустановка не дала эффекта", {});
+  return repaired;
+}
+
 /** Идемпотентная установка обёртки; безопасно вызывать перед каждым запросом. */
 function ensureTransportInstalled(): void {
   if (proxyState.installError) return;
@@ -983,6 +1012,11 @@ export default function piGoogleAiPlus(pi: ExtensionAPI): void {
   }
 
   pi.on("session_start", async (_event, ctx) => {
+    // Проверка транспорта до всего остального: после `/reload` запросы мимо
+    // кольца дают `400 User location is not supported` (как на компакции).
+    if (verifyTransportInstalled() && ctx.hasUI) {
+      ctx.ui.notify(t("transportReinstalled"), "warning");
+    }
     refreshContextLimit();
     // Лимит контекста: дописать новые модели в список (новая модель в каталоге
     // или файл v1 без списка) и применить. Без этого рычаг молча перестал бы

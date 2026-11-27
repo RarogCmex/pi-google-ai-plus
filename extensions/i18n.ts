@@ -159,6 +159,10 @@ export const MESSAGES = {
     en: "pi-google-ai-plus: proxy not enabled — {error}",
     ru: "pi-google-ai-plus: прокси не включён — {error}",
   },
+  transportReinstalled: {
+    en: "pi-google-ai-plus: transport was not installed after reload — proxy ring re-attached (Google would otherwise answer 400 «User location is not supported»)",
+    ru: "pi-google-ai-plus: после перезагрузки транспорт не стоял — кольцо прокси переустановлено (иначе Google отвечает 400 «User location is not supported»)",
+  },
 
   keysCheckNoModel: {
     en: "pi-google-ai-plus: key check needs a selected google model — the pool is probed against it",
