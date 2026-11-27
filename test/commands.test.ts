@@ -110,7 +110,7 @@ function values(prefix: string): string[] | null {
 {
   setLocale("en");
   const names = googleAiPlusCommands().map((c) => c.name);
-  assert.deepEqual(names, ["apply", "rollback", "status", "keys", "proxy", "discover"]);
+  assert.deepEqual(names, ["apply", "rollback", "status", "keys", "proxy", "discover", "context"]);
   const keys = completeArgs("keys ", googleAiPlusCommands());
   assert.deepEqual(keys?.map((i) => i.value), ["keys check", "keys auth-check", "keys cleanup-dead", "keys on", "keys off"]);
   assert.equal(keys?.[0].label, "check");
@@ -127,6 +127,8 @@ function values(prefix: string): string[] | null {
   const proxy = completeArgs("proxy ", googleAiPlusCommands());
   assert.deepEqual(proxy?.map((i) => i.value), ["proxy check", "proxy pin ", "proxy cleanup-dead", "proxy on", "proxy off"]);
   assert.equal(root?.find((i) => i.value === "proxy ")?.label, "proxy [check|pin|cleanup-dead|on|off]");
+  const context = completeArgs("context ", googleAiPlusCommands());
+  assert.deepEqual(context?.map((i) => i.value), ["context 200k", "context off"], "подсказка значения лимита");
 
   // Третий уровень: `proxy pin ` (с пробелом) открывает динамический список id.
   setDynamicPinIds(() => [
@@ -170,6 +172,7 @@ function values(prefix: string): string[] | null {
     "google-ai-plus keys",
     "google-ai-plus proxy",
     "google-ai-plus discover",
+    "google-ai-plus context",
   ]);
   assert.deepEqual(noSpace?.items.map((i) => i.label), [
     "apply [force]",
@@ -178,11 +181,12 @@ function values(prefix: string): string[] | null {
     "keys [check|auth-check|cleanup-dead|on|off]",
     "proxy [check|pin|cleanup-dead|on|off]",
     "discover",
+    "context [200k|off]",
   ]);
 
   const root = googleAiPlusArgSuggestions("/google-ai-plus ");
   assert.equal(root?.prefix, "");
-  assert.deepEqual(root?.items.map((i) => i.value), ["apply ", "rollback ", "status ", "keys ", "proxy ", "discover "]);
+  assert.deepEqual(root?.items.map((i) => i.value), ["apply ", "rollback ", "status ", "keys ", "proxy ", "discover ", "context "]);
 
   const keys = googleAiPlusArgSuggestions("/google-ai-plus keys ");
   assert.equal(keys?.prefix, "keys ");

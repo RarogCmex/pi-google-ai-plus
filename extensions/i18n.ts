@@ -100,6 +100,60 @@ export const MESSAGES = {
     ru: "Живое обнаружение Google: GET /v1beta/models, добавляет новые чат-модели, помечает отсутствующие известные",
   },
 
+  // ── Лимит контекста / ранняя авто-компакция (research/06) ──────────────
+  cmdContextDesc: {
+    en: "Context cap for auto-compaction: 200k, 200000, or off",
+    ru: "Лимит контекста для авто-компакции: 200k, 200000 или off",
+  },
+  cmdContextSetDesc: {
+    en: "set the cap in tokens (200k / 200000) — compaction fires when the estimate crosses it",
+    ru: "задать лимит в токенах (200k / 200000) — компакция сработает при пересечении порога",
+  },
+  cmdContextOffDesc: {
+    en: "disable the plugin cap (pi's own threshold stays as is)",
+    ru: "выключить лимит плагина (собственный порог pi не меняется)",
+  },
+  contextStatusOff: {
+    en: "Context cap: off (enable with /google-ai-plus context 200k)",
+    ru: "Лимит контекста: выключен (включить: /google-ai-plus context 200k)",
+  },
+  contextStatusOn: {
+    en: "Context cap: {limit} tokens — compaction fires when the estimate crosses it",
+    ru: "Лимит контекста: {limit} токенов — компакция срабатывает при пересечении порога",
+  },
+  contextInvalidSyntax: {
+    en: "Cannot parse «{value}»: use 200k, 200000 or off",
+    ru: "Не понял «{value}»: нужно 200k, 200000 или off",
+  },
+  contextInvalidRange: {
+    en: "«{value}» is out of range: {min}..{max} tokens",
+    ru: "«{value}» вне диапазона: {min}..{max} токенов",
+  },
+  contextSaveFailed: {
+    en: "Could not save the context cap: {error}",
+    ru: "Не смогла сохранить лимит контекста: {error}",
+  },
+  contextEnabled: {
+    en: "Context cap: {limit} tokens (saved to {path})",
+    ru: "Лимит контекста: {limit} токенов (сохранён в {path})",
+  },
+  contextDisabled: {
+    en: "Context cap: off (saved to {path})",
+    ru: "Лимит контекста: выключен (сохранён в {path})",
+  },
+  contextCompacting: {
+    en: "Context {tokens} over the {limit} cap — compacting",
+    ru: "Контекст {tokens} выше лимита {limit} — компактирую",
+  },
+  contextCompacted: {
+    en: "Compaction done: the next turn starts below the {limit} cap",
+    ru: "Компакция прошла: следующий ход стартует ниже лимита {limit}",
+  },
+  contextCompactFailed: {
+    en: "Compaction failed: {error}. The cap will retry after 20k tokens of growth",
+    ru: "Компакция сорвалась: {error}. Лимит повторит попытку после роста на 20k токенов",
+  },
+
   // ── Прокси (тикеты 10/11/16) ─────────────────────────────────────────
   proxyIntro: {
     en: "pi-google-ai-plus: Google requests go through proxy {url}",
@@ -236,6 +290,10 @@ export const MESSAGES = {
   metricsGroupDegenerateResponses: {
     en: "degenerate responses: {n}",
     ru: "дегенеративных ответов: {n}",
+  },
+  metricsGroupContextCompactions: {
+    en: "context compactions: {n}",
+    ru: "компакций по лимиту: {n}",
   },
   proxyUndiciNotFound: {
     en: "could not locate pi's undici (bases: {bases})",

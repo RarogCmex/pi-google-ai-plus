@@ -10,3 +10,4 @@
 | `03-free-tier-access-2026-11-26.md` | матрица доступа к моделям на свободных ключах, гео-блок, поведение прокси |
 | `04-free-tier-limits-and-aq-keys-2026-11-27.md` | лимиты free tier и ключи формата `AQ.` (Auth keys) |
 | `05-prompt-cache-and-billing-2026-11-27.md` | prompt-кэш Gemini: почему pi пишет «Cache miss: N tokens re-billed», правило 2050 токенов, 402 «prepayment credits are depleted» и смена ключа как потеря кэша |
+| `06-context-limit-2026-11-27.md` | лимит контекста для авто-компакции: пороги Anthropic/Gaia/наши замеры, экономика 150k–200k, механика `ctx.compact()` и правила гейта |

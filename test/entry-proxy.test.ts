@@ -217,7 +217,7 @@ assert.ok(handlers["session_start"]?.length, "session_start подписан");
   const root = completions("") as Array<{ value: string; label: string }>;
   assert.deepEqual(
     root.map((i) => i.value),
-    ["apply ", "rollback ", "status ", "keys ", "proxy ", "discover "],
+    ["apply ", "rollback ", "status ", "keys ", "proxy ", "discover ", "context "],
   );
   assert.equal(root.find((i) => i.value === "proxy ")?.label, "proxy [check|pin|cleanup-dead|on|off]");
 

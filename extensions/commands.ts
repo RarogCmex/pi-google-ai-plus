@@ -103,6 +103,11 @@ export function googleAiPlusCommands(): CommandSpec[] {
       ],
     },
     { name: "discover", description: t("cmdDiscoverDesc") },
+    {
+      name: "context",
+      description: t("cmdContextDesc"),
+      args: [arg("200k", "cmdContextSetDesc"), arg("off", "cmdContextOffDesc")],
+    },
   ];
 }
 

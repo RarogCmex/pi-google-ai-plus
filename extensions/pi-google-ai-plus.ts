@@ -50,6 +50,7 @@ import { type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-cod
 import { agentFile, applyFiles, loadState, loadDiscoveryReport, rollbackFiles, writeDiscovered, modelsJsonPath, stateFilePath } from "./store.ts";
 import { parseModelsResponse, classifyDiscovery, isAddableFamily, isChatModel } from "./discovery.ts";
 import { KeyPool, KeyRotator, maskKey, BILLING_COOLDOWN_MS, DEFAULT_KEYS_FILE_NAME, interpolateEnvValue, parseKeysFileContent, parseMaxRotationAttempts } from "./keys.ts";
+import { ContextLimitGate, MIN_CONTEXT_LIMIT, MAX_CONTEXT_LIMIT, formatTokenCount, loadContextLimitFile, parseContextLimit, saveContextLimitFile } from "./context-limit.ts";
 import {
   DEFAULT_PROXIES_FILE_NAME,
   PROXY_CHECK_CONCURRENCY,
@@ -122,6 +123,7 @@ function metricsSummary(): string {
     routeTimeouts: t("metricsGroupRouteTimeouts", { n: metrics.routeTimeouts }),
     truncatedStreams: t("metricsGroupTruncatedStreams", { n: metrics.truncatedStreams }),
     degenerateResponses: t("metricsGroupDegenerateResponses", { n: metrics.degenerateResponses }),
+    contextCompactions: t("metricsGroupContextCompactions", { n: metrics.contextCompactions }),
   };
   const extra = groups.length > 0 ? `; ${groups.map((g) => groupLabels[g.kind]).join("; ")}` : "";
   return t("metricsSummary", {
@@ -264,6 +266,26 @@ const keyRotationState = {
   })(),
   installedWithRotation: false,
 };
+
+// ── Лимит контекста для авто-компакции (research/06) ───────────────────────
+// Штатный порог pi — `contextWindow - reserveTokens` (у Gemini 4 окно 1M),
+// то есть на практике не срабатывает; а цена хода линейна по промпту, и каждый
+// промах implicit-кэша на 300k стоит ~$0.9. Рычаг выключен по умолчанию:
+// компакция меняет качество работы агента — включать её без явного запроса
+// нельзя. Приоритет источников: env > файл настройки плагина.
+const contextGate = new ContextLimitGate();
+let contextLimit: number | undefined;
+
+function contextLimitFilePath(): string {
+  return agentFile("google-ai-plus-context.json");
+}
+
+/** Перечитать настройку (env → файл). Дёшево: JSON в одну строку в agentDir. */
+function refreshContextLimit(): number | undefined {
+  const fromEnv = parseContextLimit(process.env.GOOGLE_CONTEXT_LIMIT);
+  contextLimit = fromEnv.limit ?? loadContextLimitFile(contextLimitFilePath()).limit;
+  return contextLimit;
+}
 
 // Представление ротации — один раз и только при выбранной модели nvidia:
 // на старте сессии (если она уже стоит) или при выборе модели.
@@ -892,7 +914,8 @@ function statusLine(ctx: ExtensionContext): string | undefined {
     : proxyState.configured
       ? maskProxy(proxyState.url!)
       : t("statusExitDirect");
-  return `g+ ${model.id} · ${t("statusKeysShort", { keys })} · ${exit}`;
+  return `g+ ${model.id} · ${t("statusKeysShort", { keys })} · ${exit}` +
+    (contextLimit === undefined ? "" : ` · ctx ${formatTokenCount(contextLimit)}`);
 }
 
 export default function piGoogleAiPlus(pi: ExtensionAPI): void {
@@ -915,6 +938,7 @@ export default function piGoogleAiPlus(pi: ExtensionAPI): void {
   }
 
   pi.on("session_start", async (_event, ctx) => {
+    refreshContextLimit();
     if (ctx.hasUI) {
       proxyState.notify = (message, type) => ctx.ui.notify(message, type);
       // Третий уровень автодополнения `proxy pin <id>`: id текущего пула.
@@ -978,6 +1002,7 @@ export default function piGoogleAiPlus(pi: ExtensionAPI): void {
 
   // ── Интерактивная статус-строка: выбор модели и смена уровня ─────────────
   pi.on("model_select", (event, ctx) => {
+    refreshContextLimit();
     if (!ctx.hasUI) return;
     ctx.ui.setStatus("google-ai-plus", statusLine(ctx));
     if (event.model.provider !== PROVIDER) {
@@ -1121,6 +1146,56 @@ export default function piGoogleAiPlus(pi: ExtensionAPI): void {
       // empty-length: честная нехватка бюджета — не брак, а подсказка.
       ctx.ui.notify(t("degenerateEmptyLength", { modelId }), "info");
     }
+  });
+
+  // ── Лимит контекста: ранняя авто-компакция (research/06) ────────────────
+  // Хук между ходами (официальный приём pi: examples/extensions/trigger-compact)
+  // — в середине хода компакция сломала бы tool-loop. Порог считается по
+  // оценке pi, а не по usage прошлого ответа: usage отстаёт на инъекции
+  // system prompt и усечённые tool results.
+  pi.on("turn_end", (_event, ctx) => {
+    if (ctx.model?.provider !== PROVIDER) return;
+    const limit = refreshContextLimit();
+    if (limit === undefined) return;
+    const candidateId = ctx.model.id;
+    const settings = pi.getSettings() as { compaction?: { enabled?: boolean } } | undefined;
+    const usage = ctx.getContextUsage();
+    const tokens = usage?.tokens ?? null;
+    const triggered = contextGate.shouldCompact({
+      tokens,
+      limit,
+      // Выключенная в pi компакция — решение пользователя, а не наша зона:
+      // рычаг молча не работает (видно в `/google-ai-plus status`).
+      compactionEnabled: settings?.compaction?.enabled !== false,
+    });
+    if (!triggered) return;
+    debug("context-limit", `${candidateId}: ${formatTokenCount(tokens ?? 0)} > ${formatTokenCount(limit)} — компакция`, {
+      tokens,
+      limit,
+    });
+    if (ctx.hasUI) {
+      ctx.ui.notify(
+        t("contextCompacting", { tokens: formatTokenCount(tokens ?? 0), limit: formatTokenCount(limit) }),
+        "info",
+      );
+    }
+    ctx.compact({
+      onComplete: () => {
+        contextGate.onCompacted();
+        metrics.contextCompactions++;
+        debug("context-limit", `${candidateId}: компакция завершена`, { limit });
+        if (ctx.hasUI) ctx.ui.notify(t("contextCompacted", { limit: formatTokenCount(limit) }), "info");
+      },
+      onError: (error) => {
+        // Повтор — не раньше REARM_DELTA_TOKENS роста: сбой компакции не должен
+        // превращаться в попытку на каждом ходе.
+        contextGate.onFailed(tokens);
+        debug("context-limit", `${candidateId}: компакция сорвалась: ${error.message}`, { limit });
+        if (ctx.hasUI) {
+          ctx.ui.notify(t("contextCompactFailed", { error: error.message }), "warning");
+        }
+      },
+    });
   });
 
   // ── Обработчики подкоманд (тикет 24): регистрация одной командой ниже ──
@@ -1936,12 +2011,54 @@ export default function piGoogleAiPlus(pi: ExtensionAPI): void {
 
   // ── Одна команда с подкомандами (тикеты 24/27): меню не загромождается ──
   type CmdCtx = Parameters<Parameters<typeof pi.registerCommand>[1]["handler"]>[1];
+  const cmdContext = async (args: string | undefined, ctx: Parameters<Parameters<typeof pi.registerCommand>[1]["handler"]>[1]) => {
+    const raw = (args ?? "").trim();
+    if (raw === "") {
+      const current = refreshContextLimit();
+      ctx.ui.notify(
+        t(current === undefined ? "contextStatusOff" : "contextStatusOn", { limit: formatTokenCount(current ?? 0) }),
+        "info",
+      );
+      return;
+    }
+    const parsed = parseContextLimit(raw);
+    if (parsed.error) {
+      ctx.ui.notify(
+        t(parsed.error === "syntax" ? "contextInvalidSyntax" : "contextInvalidRange", {
+          value: raw,
+          min: formatTokenCount(MIN_CONTEXT_LIMIT),
+          max: formatTokenCount(MAX_CONTEXT_LIMIT),
+        }),
+        "warning",
+      );
+      return;
+    }
+    try {
+      saveContextLimitFile(contextLimitFilePath(), parsed.limit);
+    } catch (error) {
+      ctx.ui.notify(
+        t("contextSaveFailed", { error: error instanceof Error ? error.message : String(error) }),
+        "error",
+      );
+      return;
+    }
+    const limit = refreshContextLimit();
+    ctx.ui.notify(
+      t(limit === undefined ? "contextDisabled" : "contextEnabled", {
+        limit: formatTokenCount(limit ?? 0),
+        path: contextLimitFilePath(),
+      }),
+      "info",
+    );
+  };
+
   const runners: Record<string, (args: string | undefined, ctx: CmdCtx) => Promise<void>> = {
     apply: cmdApply,
     rollback: cmdRollback,
     status: cmdStatus,
     keys: cmdKeys,
     proxy: cmdProxy,
+    context: cmdContext,
     discover: cmdDiscover,
   };
 
