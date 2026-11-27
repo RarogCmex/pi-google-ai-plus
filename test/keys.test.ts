@@ -17,6 +17,9 @@ import {
   maskKey,
   parseInlineKeys,
   parseKeysFileContent,
+  parseMaxRotationAttempts,
+  DEFAULT_MAX_ROTATION_ATTEMPTS,
+  MAX_ROTATION_ATTEMPTS_LIMIT,
   DEFAULT_KEYS_FILE_NAME,
   type RotationPick,
 } from "../extensions/keys.ts";
@@ -42,6 +45,7 @@ function writeKeysFile(path: string, keys: string[], mtimeOffsetMs = 0): void {
 // 1. maskKey: только суффикс, полный ключ никогда не возвращается.
 {
   assert.equal(maskKey("AIzaSyFAKEabcd1234"), "…1234");
+  assert.equal(maskKey("AQ.FAKE0000000"), "…0000", "новый Auth-ключ AQ. маскируется так же");
   assert.equal(maskKey("AIzaSyFAKEx"), "…AKEx"); // короткие — суффикс до 4 символов
   assert.equal(maskKey(""), "…");
   const full = "AIzaSyFAKEverysecretkey-ef98";
@@ -327,6 +331,50 @@ function keys(pick: RotationPick): string | undefined {
     r.markRateLimited(pick.key, 1_000, t);
   }
   assert.deepEqual(seen, ["AIzaSyFAKEpi", "AIzaSyFAKEb", "AIzaSyFAKEpi", "AIzaSyFAKEb"], "два полных круга");
+}
+
+// 18b. Потолок попыток на запрос: большой пул не крутится до исчерпания всех
+// ключей. Квоты Google считаются на проект, поэтому при массовом 429 обход
+// пула не помогает, но стоит минуты (каждая попытка — до 4 транспортных
+// повторов, плюс ожидание кулдауна). Замер 2026-11-27: 86 ключей → 174 попытки.
+{
+  assert.equal(DEFAULT_MAX_ROTATION_ATTEMPTS, 8);
+  assert.equal(parseMaxRotationAttempts(undefined), 8);
+  assert.equal(parseMaxRotationAttempts(""), 8);
+  assert.equal(parseMaxRotationAttempts("   "), 8);
+  assert.equal(parseMaxRotationAttempts("abc"), 8);
+  assert.equal(parseMaxRotationAttempts("3"), 3);
+  assert.equal(parseMaxRotationAttempts("0"), 1, "ниже пола — 1");
+  assert.equal(parseMaxRotationAttempts("-5"), 1);
+  assert.equal(parseMaxRotationAttempts("999"), MAX_ROTATION_ATTEMPTS_LIMIT, "выше потолка — потолок");
+
+  const r = new KeyRotator({ random: () => 0 });
+  r.setPool(Array.from({ length: 20 }, (_, i) => `AIzaSyFAKEk${i}`));
+  const req = r.beginRequest("AIzaSyFAKEpi", 0);
+  const seen: string[] = [];
+  let t = 0;
+  for (;;) {
+    const pick = req.pick(t);
+    if (pick.kind === "exhausted") break;
+    if (pick.kind === "wait") {
+      t += pick.ms + 1;
+      continue;
+    }
+    seen.push(pick.key);
+    r.markRateLimited(pick.key, 1_000, t);
+  }
+  assert.equal(seen.length, DEFAULT_MAX_ROTATION_ATTEMPTS, "столько попыток — и отказ, а не обход всех 21 ключей");
+  assert.equal(new Set(seen).size, seen.length, "каждая попытка — новый ключ, без ожидания кулдауна");
+
+  // Явный потолок: на том же пуле — ровно столько, сколько задано.
+  const r2 = new KeyRotator({ random: () => 0 });
+  r2.setPool(["AIzaSyFAKEb", "AIzaSyFAKEc"]);
+  const req2 = r2.beginRequest("AIzaSyFAKEpi", 0, undefined, 2);
+  assert.equal(keys(req2.pick(0)), "AIzaSyFAKEpi");
+  r2.markRateLimited("AIzaSyFAKEpi", 1_000, 0);
+  assert.equal(keys(req2.pick(0)), "AIzaSyFAKEb");
+  r2.markRateLimited("AIzaSyFAKEb", 1_000, 0);
+  assert.equal(req2.pick(0).kind, "exhausted", "потолок 2 исчерпан");
 }
 
 // 19. Все мёртвые → сразу исчерпание; ротация с одним живым ключом — не крутится.

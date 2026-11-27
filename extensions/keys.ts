@@ -7,7 +7,8 @@
  *  1. `GOOGLE_KEYS` — список через запятую (одноразовые прогоны);
  *  2. `GOOGLE_KEYS_FILE` — произвольный путь к файлу;
  *  3. `~/.pi/agent/google-keys.json` — файл по умолчанию.
- * Формат файла: `{"keys": ["AIzaSyFAKE…", …]}`; значения поддерживают
+ * Формат файла: `{"keys": ["AIza…", "AQ.…", …]}` (оба формата ключей
+ * Google: Standard `AIza…` и Auth `AQ.…`); значения поддерживают
  * `$ENV_VAR`/`${ENV_VAR}`-интерполяцию в стиле пи. Ключ пи всегда первый в
  * кольце запроса (его подставляет сам пи в `Authorization`).
  *
@@ -285,6 +286,30 @@ export type RotationPick =
   | { kind: "wait"; ms: number }
   | { kind: "exhausted" };
 
+/**
+ * Потолок попыток ротации на один запрос. Квоты Google считаются на проект,
+ * а не на ключ (официальная страница rate limits: «Rate limits are applied per
+ * project, not per API key»), поэтому при массовом 429 обход большого пула
+ * почти не помогает, но стоит дорого: каждая попытка — до четырёх запросов
+ * транспортного повтора, а между кругами — ожидание кулдауна. Без потолка пул
+ * из десятков ключей превращал один запрос пользователя в минуты ротации
+ * (живой замер 2026-11-27: 86 ключей → 174 попытки и ~30 с только на ожидании
+ * кулдауна, а с транспортными повторами — в десятки минут). Восемь попыток
+ * хватает, чтобы обойти несколько исчерпанных проектов, и при этом отказ пи
+ * приходит за секунды, а не за минуты.
+ */
+export const DEFAULT_MAX_ROTATION_ATTEMPTS = 8;
+/** Верхняя граница `GOOGLE_ROTATION_MAX_ATTEMPTS`: потолок потолка. */
+export const MAX_ROTATION_ATTEMPTS_LIMIT = 64;
+
+/** Разбор `GOOGLE_ROTATION_MAX_ATTEMPTS`: положительное целое 1..64, дефолт 8. */
+export function parseMaxRotationAttempts(raw: string | undefined): number {
+  if (raw === undefined || raw.trim() === "") return DEFAULT_MAX_ROTATION_ATTEMPTS;
+  const value = Number(raw);
+  if (!Number.isFinite(value)) return DEFAULT_MAX_ROTATION_ATTEMPTS;
+  return Math.max(1, Math.min(MAX_ROTATION_ATTEMPTS_LIMIT, Math.round(value)));
+}
+
 export interface RotationKeyStatus {
   masked: string;
   state: "ready" | "cooldown" | "dead";
@@ -299,15 +324,20 @@ export interface RotationKeyStatus {
  */
 export class RotationRequest {
   private readonly attemptsByKey = new Map<string, number>();
+  private totalAttempts = 0;
+  private readonly maxAttempts: number;
   private readonly rotator: KeyRotator;
   private readonly ring: string[];
   /** Модель запроса (тикет 22): кулдауны считаются по паре (ключ, модель). */
   readonly model: string | undefined;
 
-  constructor(rotator: KeyRotator, ring: string[], model?: string) {
+  constructor(rotator: KeyRotator, ring: string[], model?: string, maxAttempts: number = DEFAULT_MAX_ROTATION_ATTEMPTS) {
     this.rotator = rotator;
     this.ring = ring;
     this.model = model;
+    this.maxAttempts = Number.isFinite(maxAttempts)
+      ? Math.max(1, Math.min(MAX_ROTATION_ATTEMPTS_LIMIT, Math.round(maxAttempts)))
+      : DEFAULT_MAX_ROTATION_ATTEMPTS;
   }
 
   /** Есть ли смысл вращаться: ≥2 живых ключа, либо ≥1 живой при мёртвом ключе пи. */
@@ -320,10 +350,13 @@ export class RotationRequest {
   /**
    * Следующий ключ: липкий активный, дальше по кольцу; готовые предпочитются
    * ожидающим. Каждый живой ключ — не больше двух попыток на запрос (два полных
-   * круга по живым; мёртвый посреди запроса ключ круги не раздувает). Все живые
-   * с попытками в кулдауне — ждать ближайший откат; попыток не осталось — исчерпание.
+   * круга по живым; мёртвый посреди запроса ключ круги не раздувает), а всего
+   * попыток на запрос — не больше `maxAttempts` (см. `DEFAULT_MAX_ROTATION_ATTEMPTS`).
+   * Все живые с попытками в кулдауне — ждать ближайший откат; попыток не
+   * осталось — исчерпание.
    */
   pick(now: number): RotationPick {
+    if (this.totalAttempts >= this.maxAttempts) return { kind: "exhausted" };
     const ready = (k: string): boolean =>
       !this.rotator.isDead(k) && this.rotator.cooldownLeft(k, now, this.model) === 0;
     const hasAttempts = (k: string): boolean => (this.attemptsByKey.get(k) ?? 0) < 2;
@@ -345,6 +378,7 @@ export class RotationRequest {
     }
     if (chosen !== undefined) {
       this.attemptsByKey.set(chosen, (this.attemptsByKey.get(chosen) ?? 0) + 1);
+      this.totalAttempts += 1;
       return { kind: "key", key: chosen };
     }
 
@@ -632,12 +666,17 @@ export class KeyRotator {
    * друг с другом за один и тот же первый живой ключ (меньше коллизий и 429).
    * Порядок внутри круга и липкость активного ключа не меняются.
    */
-  beginRequest(requestKey: string | undefined, _now: number, model?: string): RotationRequest {
+  beginRequest(
+    requestKey: string | undefined,
+    _now: number,
+    model?: string,
+    maxAttempts: number = DEFAULT_MAX_ROTATION_ATTEMPTS,
+  ): RotationRequest {
     this.mergeShared(_now); // тикет 26: свежие чужие dead/кулдауны до выбора ключа
     const ring: string[] = [];
     if (requestKey) ring.push(requestKey);
     for (const key of this.pool) if (!ring.includes(key)) ring.push(key);
-    return new RotationRequest(this, this.circularShift(ring, requestKey), model);
+    return new RotationRequest(this, this.circularShift(ring, requestKey), model, maxAttempts);
   }
 
   /**

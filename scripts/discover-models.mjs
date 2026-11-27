@@ -43,7 +43,7 @@ function readPoolKeys() {
   if (existsSync(file)) {
     try {
       const parsed = JSON.parse(readFileSync(file, "utf8"));
-      if (Array.isArray(parsed?.keys)) return parsed.keys.map((k) => String(k).trim()).filter((k) => k.startsWith("AIza"));
+      if (Array.isArray(parsed?.keys)) return parsed.keys.map((k) => String(k).trim()).filter(Boolean);
     } catch {
       // битый файл — идём к env
     }

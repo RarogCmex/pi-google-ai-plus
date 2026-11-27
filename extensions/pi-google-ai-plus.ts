@@ -49,7 +49,7 @@ import { createRequire } from "node:module";
 import { type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { agentFile, applyFiles, loadState, loadDiscoveryReport, rollbackFiles, writeDiscovered, modelsJsonPath, stateFilePath } from "./store.ts";
 import { parseModelsResponse, classifyDiscovery, isAddableFamily, isChatModel } from "./discovery.ts";
-import { KeyPool, KeyRotator, maskKey, DEFAULT_KEYS_FILE_NAME, interpolateEnvValue, parseKeysFileContent } from "./keys.ts";
+import { KeyPool, KeyRotator, maskKey, DEFAULT_KEYS_FILE_NAME, interpolateEnvValue, parseKeysFileContent, parseMaxRotationAttempts } from "./keys.ts";
 import {
   DEFAULT_PROXIES_FILE_NAME,
   PROXY_CHECK_CONCURRENCY,
@@ -211,6 +211,11 @@ let suppressedSwitchCount = 0;
 // потому, что живой NIM заголовки в 429 не отдаёт, а рейт-лимит на аккаунт
 // плавает, так что опереться на retry-after нельзя.
 const TRANSPORT_RETRY = { maxRetries: 3, minDelayMs: 2_000, maxDelayMs: 30_000 } as const;
+// Потолок попыток ротации на один запрос: квоты Google считаются на проект,
+// поэтому при массовом 429 обход большого пула не помогает, но стоит минуты
+// (каждый ключ — до четырёх транспортных повторов, плюс ожидание кулдауна).
+// Обоснование и живой замер — в `DEFAULT_MAX_ROTATION_ATTEMPTS` (keys.ts).
+const rotationMaxAttempts = parseMaxRotationAttempts(process.env.GOOGLE_ROTATION_MAX_ATTEMPTS);
 // Прозрачный повтор 429/503: у Google перегрузка — это обычный 503
 // UNAVAILABLE («model is currently experiencing high demand»), плюс 429 с
 // выбранной квотой. Статусные повторы ундичи это лечат, поэтому откат чуть
@@ -513,6 +518,7 @@ function ensureTransportInstalled(): void {
         rotator: keyRotator,
         getPoolKeys: () => keyPool.refresh(),
         enabled: () => keyRotationState.enabled,
+        maxAttempts: rotationMaxAttempts,
         onSwitch: (info: { from: string; to: string; status: number }) => {
           metrics.keySwitches++;
           debug("google-rotation-switch", `${maskKey(info.from)} → ${maskKey(info.to)}`, {

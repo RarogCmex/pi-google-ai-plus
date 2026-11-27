@@ -61,6 +61,11 @@ import { placeholders, tIn } from "../extensions/i18n.ts";
     false,
     "ключ из текста ошибки не должен утекать в сводку",
   );
+  assert.equal(
+    keyCheckUnknownSample([{ error: "boom AQ.FAKE0000000" }])?.includes("AQ.FAKE0000000"),
+    false,
+    "новый Auth-ключ AQ. тоже маскируется",
+  );
   assert.equal(keyCheckUnknownSample([{ status: 451 }, { error: "later" }]), "HTTP 451", "первый статус важнее");
 }
 

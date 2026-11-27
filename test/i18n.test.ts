@@ -59,7 +59,7 @@ import { parseKeysFileContent } from "../extensions/keys.ts";
   // Незаполненная подстановка остаётся видимой (не молча пустой).
   assert.equal(tIn("en", "proxyIntro", {}), "pi-google-ai-plus: Google requests go through proxy {url}");
   // Числа приводятся к строке.
-  assert.ok(tIn("ru", "rotationExhausted", { status: 429, attempts: 6 }).includes("(6 попыток)"));
+  assert.ok(tIn("ru", "rotationExhausted", { status: 429, attempts: 6 }).includes("6 попыток"));
 }
 
 // 5. Полнота каталога: обе локали непустые, наборы подстановок совпадают.

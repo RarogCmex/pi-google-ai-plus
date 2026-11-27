@@ -637,8 +637,8 @@ export const MESSAGES = {
     ru: "Google {status}: ключ {key} мёртв — исключён из ротации до конца сессии",
   },
   rotationExhausted: {
-    en: "Google {status}: two rotation rounds ({attempts} attempts) did not help — returning the error to pi. Pool status: /google-ai-plus keys",
-    ru: "Google {status}: два круга ротации ({attempts} попыток) не помогли — отдаю ошибку пи. Статус пула: /google-ai-plus keys",
+    en: "Google {status}: key rotation stopped after {attempts} attempts — returning the error to pi. Pool status: /google-ai-plus keys",
+    ru: "Google {status}: ротация ключей остановлена после {attempts} попыток — отдаю ошибку пи. Статус пула: /google-ai-plus keys",
   },
   rotationCooldownWait: {
     en: "Google 429: all pool keys are in cooldown — waiting {seconds}s (interrupt with Esc)",
@@ -712,8 +712,8 @@ export const MESSAGES = {
   },
   // {file} — абсолютный путь из `agentFile()` (см. комментарий у proxyPoolNotSet).
   keysPoolNotSet: {
-    en: 'pi-google-ai-plus: no key pool — create {file} ({"keys": ["AIzaSyFAKE…", …]}) or set GOOGLE_KEYS[_FILE]; rotation is inactive',
-    ru: 'pi-google-ai-plus: пул ключей не задан — создайте {file} ({"keys": ["AIzaSyFAKE…", …]}) или задайте GOOGLE_KEYS[_FILE]; ротация не активна',
+    en: 'pi-google-ai-plus: no key pool — create {file} ({"keys": ["AIza…", "AQ.…", …]}) or set GOOGLE_KEYS[_FILE]; rotation is inactive',
+    ru: 'pi-google-ai-plus: пул ключей не задан — создайте {file} ({"keys": ["AIza…", "AQ.…", …]}) или задайте GOOGLE_KEYS[_FILE]; ротация не активна',
   },
   keysPiKeyMark: {
     en: " (pi key)",

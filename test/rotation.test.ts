@@ -16,7 +16,7 @@ import {
   DEFAULT_ROTATION_COOLDOWN_MS,
   MAX_ROTATION_COOLDOWN_MS,
 } from "../extensions/proxy.ts";
-import { KeyRotator, maskKey } from "../extensions/keys.ts";
+import { KeyRotator, maskKey, DEFAULT_MAX_ROTATION_ATTEMPTS } from "../extensions/keys.ts";
 
 /* ── Фейки протокола ундичи ─────────────────────────────────────────────── */
 
@@ -116,6 +116,7 @@ function makeRotation(opts: {
   enabled?: boolean;
   respond: Responder;
   now?: () => number;
+  maxAttempts?: number;
   cooldown?: { defaultCooldownMs?: number; maxCooldownMs?: number; minCooldownMs?: number };
   onSwitch?: (info: { from: string; to: string; status: number }) => void;
   onDeadKey?: (key: string, status: number) => void;
@@ -130,6 +131,7 @@ function makeRotation(opts: {
     getPoolKeys: () => opts.poolKeys ?? [],
     enabled: () => opts.enabled ?? true,
     now: opts.now,
+    maxAttempts: opts.maxAttempts,
     ...opts.cooldown,
     onSwitch: opts.onSwitch,
     onDeadKey: opts.onDeadKey,
@@ -393,6 +395,38 @@ function makeRotation(opts: {
   assert.equal(handler.rec.ended, true);
   assert.deepEqual(exhausted, [{ attempts: 4, status: 429 }]);
   assert.ok(waits.length >= 1, "были ожидания кулдаунов");
+}
+
+// 6b. Потолок попыток: массовый 429 на большом пуле не крутит все ключи.
+// Квоты Google считаются на проект, а не на ключ, поэтому обход десятков
+// ключей подряд почти не помогает, но стоит минуты (до 4 транспортных
+// повторов на попытку + ожидание кулдауна). Замер 2026-11-27: 86 ключей → 174
+// попытки; теперь — не больше MAX попыток на запрос.
+{
+  const exhausted: Array<{ attempts: number; status: number }> = [];
+  const pool = Array.from({ length: 20 }, (_, i) => `AIzaSyFAKEpool${i}`);
+  const { target, rotation } = makeRotation({
+    poolKeys: pool,
+    respond: () => ({ status: 429, headers: { "retry-after-ms": "5" }, body: '{"error":{"code":429,"message":"Quota exceeded for metric: generate_content_free_tier_requests, limit: 20"}}' }),
+    onExhausted: (info) => exhausted.push(info),
+  });
+  const handler = makeReceiver();
+  rotation.dispatch({ origin: "https://generativelanguage.googleapis.com", path: "/v1beta/models/gemini-4-hydrogen:streamGenerateContent", headers: { authorization: "Bearer AIzaSyFAKEpi" }, body: "{}" }, handler);
+  await flush(40);
+  assert.equal(target.attempts.length, DEFAULT_MAX_ROTATION_ATTEMPTS, "попыток — ровно потолок, а не два круга по 21 ключу");
+  assert.deepEqual(exhausted, [{ attempts: DEFAULT_MAX_ROTATION_ATTEMPTS, status: 429 }]);
+  assert.equal(handler.rec.status, 429, "пи получает настоящий 429");
+
+  // Явный потолок через опцию слоя.
+  const limited = makeRotation({
+    poolKeys: pool,
+    maxAttempts: 3,
+    respond: () => ({ status: 429, headers: { "retry-after-ms": "5" }, body: "{}" }),
+  });
+  const h2 = makeReceiver();
+  limited.rotation.dispatch({ origin: "https://generativelanguage.googleapis.com", path: "/v1beta/models/gemini-4-hydrogen:streamGenerateContent", headers: { authorization: "Bearer AIzaSyFAKEpi" }, body: "{}" }, h2);
+  await flush(40);
+  assert.equal(limited.target.attempts.length, 3);
 }
 
 /* ── 7. 5xx и прочие статусы — без смены ключа ──────────────────────────── */

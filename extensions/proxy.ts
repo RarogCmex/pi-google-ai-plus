@@ -501,8 +501,10 @@ export interface RotationLayerOptions {
   onSwitch?: (info: { from: string; to: string; status: number }) => void;
   /** Ключ умер 401/403. */
   onDeadKey?: (key: string, status: number) => void;
-  /** Два круга пройдены — отдаём пи настоящий 429. */
+  /** Ротация исчерпана (два круга или потолок попыток) — отдаём пи настоящий 429. */
   onExhausted?: (info: { attempts: number; status: number }) => void;
+  /** Потолок попыток ротации на запрос (по умолчанию 8, см. keys.ts). */
+  maxAttempts?: number;
   /** Все ключи в кулдауне — ждём ближайший откат. */
   onCooldownWait?: (ms: number) => void;
   /** Ответ не лечится сменой ключа (нет квоты у модели, гео-блок, иное). */
@@ -612,7 +614,7 @@ async function runRotationLoop(
       if (pick.kind === "exhausted") {
         if (lastResponse) {
           options.onExhausted?.({ attempts, status: lastResponse.status });
-          options.log?.("rotation-exhausted", `2 круга пройдены (${attempts} попыток) — отдаю ${lastResponse.status}`, {});
+          options.log?.("rotation-exhausted", `ротация исчерпана (${attempts} попыток) — отдаю ${lastResponse.status}`, {});
           deliverBufferedResponse(real, controller, lastResponse);
         } else {
           // Все ключи мертвы ещё до первой попытки: ведём себя как сегодня.
@@ -707,7 +709,7 @@ export function withKeyRotation(target: DispatchTarget, options: RotationLayerOp
           const requestKey = extractApiKey((opts as { headers?: unknown } | null)?.headers);
           options.rotator.setPool(options.getPoolKeys());
           const model = extractModelFromPath((opts as { path?: unknown } | null)?.path);
-          request = options.rotator.beginRequest(requestKey, (options.now ?? Date.now)(), model);
+          request = options.rotator.beginRequest(requestKey, (options.now ?? Date.now)(), model, options.maxAttempts);
           if (!request.isUseful()) passthrough = true;
         }
       } catch {

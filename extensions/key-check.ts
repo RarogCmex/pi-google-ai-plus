@@ -87,7 +87,9 @@ export function keyCheckUnknownSample(entries: Array<{ status?: number; error?: 
 }
 
 function redactKeyMaterial(text: string): string {
-  return text.replace(/AIza[0-9A-Za-z_-]{10,}/g, "AIza…");
+  // Оба формата ключей Google: старый Standard `AIza…` и новый Auth `AQ.…`
+  // (AI Studio выдаёт только его с 2026-05-28; живые пробы 2026-11-27).
+  return text.replace(/(AIza|AQ\.)[0-9A-Za-z_-]{10,}/g, "$1…");
 }
 
 /* ------------------------------------------------------------------ */
