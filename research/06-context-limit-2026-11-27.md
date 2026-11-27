@@ -3,7 +3,8 @@
 2026-11-27. Проектное решение под жалобу «Cache miss: 300k tokens re-billed».
 Числа из `research/05`, из официальных доков Anthropic/Google/OpenAI и из
 публичных замеров (ссылки ниже). Код: `extensions/context-limit.ts` (шов),
-входная точка (хук `turn_end`), `test/context-limit.test.ts`.
+`extensions/store.ts` (применение оверрайда), `test/context-limit.test.ts`,
+`test/store.test.ts` (блок 7).
 
 ## 1. Почему рычаг вообще нужен
 
@@ -58,30 +59,49 @@ $0.16. Спуск 300k → 200k экономит $0.034/ход и окупает
 ## 4. Механика в pi
 
 * `shouldCompact = contextTokens > contextWindow - reserveTokens`
-  (`dist/core/compaction/compaction.js`). Настроить per-model можно через
-  `settings.compaction.modelOverrides["google/<id>"].reserveTokens` — но у
-  расширения **нет API записи настроек**, а reload не гарантирован, поэтому
-  писать чужой `settings.json` мы не стали (это в плане Б, если понадобится).
-* Официальный приём — `ctx.getContextUsage()` + `ctx.compact()` из хука
-  (`examples/extensions/trigger-compact.ts`). Взят он: компакция запускается
-  между ходами (`turn_end`), а не в середине tool-loop.
-* `customInstructions` **не передаём**: встроенный промпт pi уже требует
+  (`dist/core/compaction/compaction.js`). Значит порог задаётся двумя рычагами:
+  `contextWindow` модели или `reserveTokens` из настроек. Настроить per-model можно
+  через `settings.compaction.modelOverrides["google/<id>"].reserveTokens` — но у
+  расширения **нет API записи настроек**, а reload не гарантирован, поэтому этот
+  путь оставлен как план Б.
+* Выбранное решение — **оверрайд `contextWindow`** в `<agentDir>/models.json`:
+  плагин держит там же свои записи (леджер, бэкапы, rollback), а pi читает это
+  поле в `composeModelProvider` (слой `modelOverrides` — самый верхний).
+  Окно = `лимит + reserveTokens`, поэтому порог выходит ровно в лимит:
+  200k → окно 216384 при `reserveTokens` 16384.
+* Почему не `ctx.compact()` из хука: `AgentSession.compact()` первым делом
+  делает `await this.abort()` — компакция из `turn_end` убивала текущий прогон,
+  и после неё ход не продолжался (extension API не имеет `continue()`;
+  `turn_end`-handoff `{continue:true}` отклоняется, потому что после компакции
+  последнее сообщение в проекции — `assistant`, а `canContinue` требует
+  `finalRole !== "assistant"`). Штатный путь pi
+  (`_checkCompaction` + `_compactBeforeNextAssistantResponse`) компактит по
+  порогу **и продолжает работу сам** — именно то, что нужно.
+* `customInstructions` не передаём вообще: встроенный промпт pi уже требует
   «Preserve exact file paths, function names, and error messages», а file-ops
-  (read/modified) сохраняются структурно (`extractFileOperations`). Свои
-  инструкции дублировали бы это и добавляли расхождение с pi.
+  (read/modified) сохраняются структурно (`extractFileOperations`).
+
+### Цена оверрайда
+
+`contextWindow` — не только порог компакции: по нему `clampMaxTokensToContext`
+(`pi-ai/dist/api/simple-options.js`) урезает `maxTokens`. У самого порога
+(вход ~183k при окне 200k) вывод ужимается до ~13k — это нормальная жизнь pi
+с любым 200k-окном; после компакции ограничение снимается. Второй эффект —
+`isContextOverflow` теперь ловит фактический input > лимита и запускает
+штатное восстановление (compact+retry) — это желаемое поведение.
 
 ## 5. Поведение рычага (что зафиксировано тестами)
 
-| Ситуация | Решение |
+| Ситуация | Поведение |
 |---|---|
-| лимит `off` / не задан | никогда |
-| `settings.compaction.enabled = false` | никогда (это решение пользователя) |
-| оценка `null` (сразу после компакции) | ждём следующий замер |
-| контекст пересёк порог | компакция, гейт защёлкивается |
-| повторный `turn_end` до ответа | не запускает вторую |
-| включение лимита на контексте 350k | срабатывает сразу (пересчёт при смене лимита) |
-| компакция сорвалась | повтор только после +20k токенов роста |
-| компакция прошла | следующее решение — по новой оценке |
+| лимит `off` / не задан | никаких записей в `models.json` |
+| лимит включён | `modelOverrides[id].contextWindow = лимит + reserve` для чат-моделей google |
+| сменили лимит | те же записи, новое окно (без конфликтов с леджером) |
+| повторное применение | no-op (идемпотентно) |
+| `off` / `rollback` | записи удалены по леджеру, статика не тронута |
+| в каталоге появилась новая модель | `session_start` дописывает id и применяет |
+| ручная правка того же оверрайда | конфликт: без `force` не перезаписывается (об этом говорит команда) |
+| файл настройки битый / без списка моделей | рычаг молча выключен (список нужен, чтобы не сужать чужие модели) |
 
 ## 6. Что остаётся вне рычага
 
@@ -92,13 +112,19 @@ $0.16. Спуск 300k → 200k экономит $0.034/ход и окупает
 * `keepRecentTokens` pi (дефолт 20k) — рекомендация в статусе: 24–32k, если
   сессия tool-heavy; менять за пользователя не стали.
 
-## 7. Как перемерить
+## 7. Как проверить и перемерить
 
 ```bash
-# сколько компакций рычаг сделал и сколько денег ушло на миссы
-/google-ai-plus status        # счётчик «компакций по лимиту»
-PI_GOOGLE_AI_PLUS_DEBUG=1     # stage context-limit: tokens, limit, сбои
+/google-ai-plus context 200k     # включить; в ответе — окно и число моделей
+/google-ai-plus context           # текущий лимит
+/google-ai-plus status            # в статус-строке — «ctx 200k»
+PI_GOOGLE_AI_PLUS_DEBUG=1         # stage context-limit: окно, список моделей, конфликты
 ```
+
+Что смотреть в `models.json` (`~/.pi/agent/models.json`):
+`providers.google.modelOverrides["gemini-4-neon"].contextWindow` = лимит +
+`compaction.reserveTokens`. Если там же лежит ваша ручная правка той же
+модели — она не перезаписывается без `/google-ai-plus apply force`.
 
 Если на твоём профиле (много MCP/codemode и больших tool-выводов) 200k окажется
 низко — поднимай до 220–250k одной командой: `/google-ai-plus context 250k`.

@@ -35,6 +35,12 @@
   моделей в `<agentDir>/models.json` с леджером владения (только свои `id`).
   `agentDir` = `getAgentDir()` (`$PI_CODING_AGENT_DIR`, иначе `~/.pi/agent`) —
   не зашивать `homedir() + ".pi/agent"`.
+- `extensions/context-limit.ts` — лимит контекста для ранней авто-компакции:
+  разбор значения, арифметика окна (`лимит + reserveTokens`, потому что порог
+  pi — `contextWindow - reserveTokens`) и файл настройки. Применение — через
+  `modelOverrides[id].contextWindow` в `models.json` (см. `store.ts`), а не
+  через `ctx.compact()`: `AgentSession.compact()` начинается с `abort()`
+  прогона, после чего ход не продолжается.
 - `extensions/metrics.ts`, `extensions/i18n.ts`, `extensions/commands.ts` —
   счётчики сессии, все пользовательские строки (en/ru), каталог подкоманд.
 - `test/` — офлайн-тесты, `scripts/run-tests.mjs` — кроссплатформенный раннер.

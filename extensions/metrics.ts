@@ -25,8 +25,6 @@ export interface MetricsSnapshot {
   truncatedStreams: number;
   /** Дегенеративные ответы при HTTP 200: коллапс, утечка токена, пустой ответ (исследование 06). */
   degenerateResponses: number;
-  /** Компакции, запущенные лимитом плагина (research/06). */
-  contextCompactions: number;
 }
 
 export class SessionMetrics {
@@ -40,7 +38,6 @@ export class SessionMetrics {
   routeTimeouts = 0;
   truncatedStreams = 0;
   degenerateResponses = 0;
-  contextCompactions = 0;
 
   noteResponse(status: number): void {
     this.responses.set(status, (this.responses.get(status) ?? 0) + 1);
@@ -58,7 +55,6 @@ export class SessionMetrics {
       routeTimeouts: this.routeTimeouts,
       truncatedStreams: this.truncatedStreams,
       degenerateResponses: this.degenerateResponses,
-      contextCompactions: this.contextCompactions,
     };
   }
 
@@ -87,7 +83,6 @@ export class SessionMetrics {
     if (this.routeTimeouts > 0) groups.push({ kind: "routeTimeouts", value: this.routeTimeouts });
     if (this.truncatedStreams > 0) groups.push({ kind: "truncatedStreams", value: this.truncatedStreams });
     if (this.degenerateResponses > 0) groups.push({ kind: "degenerateResponses", value: this.degenerateResponses });
-    if (this.contextCompactions > 0) groups.push({ kind: "contextCompactions", value: this.contextCompactions });
     return { responses, groups };
   }
 }

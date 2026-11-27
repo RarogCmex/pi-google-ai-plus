@@ -5,11 +5,13 @@
  * (блок 1b только резолвит пути при подменённом `$PI_CODING_AGENT_DIR`, не пишет).
  */
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import { MODELS_SCHEMA_URL } from "../extensions/merge-models.ts";
+import { saveContextLimitState } from "../extensions/context-limit.ts";
 import {
   agentFile,
   applyFiles,
@@ -307,6 +309,72 @@ assert.ok(defaults.modelsJson.endsWith(join(".pi", "agent", "models.json")), "д
   const result = rollbackFiles(p);
   assert.ok(result.removed.includes("google/models/zyphra/zamba2-7b-instruct"), "найденная модель не откатилась");
   assert.ok(!readModels(p).providers?.google?.models?.some((m: any) => m.id === "zyphra/zamba2-7b-instruct"));
+}
+
+// 7. Лимит контекста — третий слой желаемого состояния (research/06).
+// Оверрайд `contextWindow` должен дойти до models.json, а `off` — вычистить его
+// по леджеру: именно это отличие делает рычаг обратимым.
+{
+  const base = freshDir("context-limit");
+  const overridesFile = join(base, "overrides.json");
+  writeOverrides(overridesFile);
+  const p = storePaths(base, overridesFile);
+
+  // 7a. Лимит без списка моделей — ничего не применяет (нечего сужать).
+  saveContextLimitState(p.contextFile, { limit: 200_000 });
+  applyFiles(false, p);
+  assert.equal(
+    readModels(p).providers.google.modelOverrides["gemini-4-neon"],
+    undefined,
+    "пустой список моделей не должен давать оверрайд",
+  );
+
+  // 7b. Список есть — окно = лимит + резерв, статические оверрайды целы.
+  saveContextLimitState(p.contextFile, { limit: 200_000, reserve: 16_384, models: ["gemini-4-neon", "gemini-4-carbon"] });
+  const applied = applyFiles(false, p);
+  assert.equal(applied.conflicts.length, 0, "свой оверрайд не должен конфликтовать при первой записи");
+  const models = readModels(p);
+  assert.deepEqual(models.providers.google.modelOverrides["gemini-4-neon"], { contextWindow: 216_384 });
+  assert.deepEqual(models.providers.google.modelOverrides["gemini-4-carbon"], { contextWindow: 216_384 });
+  assert.deepEqual(
+    models.providers.google.modelOverrides["minimaxai/minimax-m3"],
+    { reasoning: true, thinkingLevelMap: { off: "disabled" } },
+    "оверрайд пакета затёрт лимитом контекста",
+  );
+
+  // 7c. Повтор идемпотентен: второй apply не даёт конфликтов и не меняет файл.
+  const again = applyFiles(false, p);
+  assert.equal(again.changed, false, "повторное применение должно быть no-op");
+  assert.equal(again.conflicts.length, 0);
+
+  // 7d. Смена лимита — новое окно в тех же записях.
+  saveContextLimitState(p.contextFile, { limit: 150_000, reserve: 16_384, models: ["gemini-4-neon", "gemini-4-carbon"] });
+  applyFiles(false, p);
+  assert.deepEqual(readModels(p).providers.google.modelOverrides["gemini-4-neon"], { contextWindow: 166_384 });
+
+  // 7e. `off` — записи вычищены по леджеру, статика осталась.
+  saveContextLimitState(p.contextFile, {});
+  const cleared = applyFiles(false, p);
+  assert.deepEqual(cleared.pruned.sort(), ["google/modelOverrides/gemini-4-carbon", "google/modelOverrides/gemini-4-neon"]);
+  const after = readModels(p);
+  assert.equal(after.providers.google.modelOverrides["gemini-4-neon"], undefined, "окно модели не восстановлено");
+  assert.ok(after.providers.google.modelOverrides["minimaxai/minimax-m3"], "статический оверрайд пострадал от отключения");
+
+  // 7f. Записанное валидно не для нас, а для pi: грузим финальный models.json
+  //     ЕЁ загрузчиком. Схема `ModelOverrideSchema` — единственный судья того,
+  //     что оверрайд вообще применят.
+  saveContextLimitState(p.contextFile, { limit: 200_000, reserve: 16_384, models: ["gemini-4-neon"] });
+  applyFiles(false, p);
+  const { ModelConfig } = createRequire(join(realpathSync(join("node_modules", "@earendil-works", "pi-coding-agent")), "index.js"))(
+    "./dist/core/model-config.js",
+  ) as { ModelConfig: { load(path: string): Promise<{ providers: Map<string, any>; error?: unknown }> } };
+  const loaded = await ModelConfig.load(p.modelsJson);
+  assert.equal(loaded.error, undefined, `pi отклонила итоговый models.json: ${JSON.stringify(loaded.error)}`);
+  assert.deepEqual(
+    loaded.providers.get("google")?.modelOverrides?.["gemini-4-neon"],
+    { contextWindow: 216_384 },
+    "pi не увидела наш оверрайд контекста",
+  );
 }
 
 rmSync(dir, { recursive: true, force: true });

@@ -1,16 +1,22 @@
 /**
- * Рычаг «лимит контекста»: расширение включает встроенную компакцию pi раньше
- * её штатного порога (`contextWindow - reserveTokens`; у Gemini 4 окно 1M, то
- * есть штатно компакция почти никогда не срабатывает).
+ * Рычаг «лимит контекста»: расширение сужает `contextWindow` модели google так,
+ * чтобы встроенная компакция pi срабатывала раньше её штатного порога.
  *
- * Зачем: у Gemini 4 **нет явного prompt-кэша** — только implicit, и он best
- * effort. Цена хода линейна по размеру промпта (`gemini-4-neon`: input $3/M,
- * cacheRead $0.15/M), а каждый промах на промпте 300k стоит ~$0.9. Замеры и
- * экономика порога — `research/06-context-limit-2026-11-27.md`.
+ * Зачем: у Gemini 4 окно 1M, то есть штатный порог pi
+ * (`contextWindow - reserveTokens`) практически не наступает, а цена хода
+ * линейна по промпту — у Gemini 4 **нет явного prompt-кэша**, implicit работает
+ * best effort, и промах на 300k стоит ~$0.9. Замеры и экономика порога —
+ * `research/06-context-limit-2026-11-27.md`.
  *
- * Шов чистый: решение не знает ни про pi, ни про транспорт. Файл настройки
- * (<agentDir>/google-ai-plus-context.json) читается функциями ниже — путь
- * параметром, чтобы тесты жили во временном каталоге.
+ * Почему оверрайд, а не `ctx.compact()` из хука: `AgentSession.compact()`
+ * начинается с `abort()` текущего прогона, поэтому компакция, запущенная из
+ * `turn_end`, убивала tool-loop и ход не продолжался. Штатный путь pi
+ * (`_checkCompaction` / `_compactBeforeNextAssistantResponse`) компактит и
+ * продолжает работу сам, но считает порог из `model.contextWindow` — значит
+ * достаточно сузить окно.
+ *
+ * Шов чистый: здесь нет ни pi, ни транспорта — разбор значения, арифметика окна
+ * и файл настройки. Применение (models.json + refresh) — в `store.ts`.
  */
 import { readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 
@@ -21,12 +27,8 @@ export const MIN_CONTEXT_LIMIT = 20_000;
  * `contextWindow - reserveTokens`, и «лимит» больше миллиона не имеет смысла.
  */
 export const MAX_CONTEXT_LIMIT = 1_048_576;
-/**
- * Насколько должен вырасти контекст после неудачной компакции, прежде чем
- * пробовать снова. Без этого сбой («generation hit the token cap») превращался
- * бы в компакцию на каждом ходе.
- */
-export const REARM_DELTA_TOKENS = 20_000;
+/** `compaction.reserveTokens` pi по умолчанию (`dist/core/settings-defaults.js`). */
+export const DEFAULT_RESERVE_TOKENS = 16_384;
 
 /** Разбор пользовательского значения: `200k`, `200000`, `off`. */
 export interface ParsedContextLimit {
@@ -61,116 +63,97 @@ export function formatTokenCount(tokens: number): string {
   return `${k >= 100 ? Math.round(k) : k.toFixed(0)}k`;
 }
 
-export interface ContextGateInput {
-  /** Оценка контекста из `ctx.getContextUsage()`; `null` — сразу после компакции. */
-  tokens: number | null;
-  /** Лимит плагина; `undefined` — рычаг выключен. */
-  limit: number | undefined;
-  /** Встроенная компакция pi (`settings.compaction.enabled`); выключена — не вмешиваемся. */
-  compactionEnabled: boolean;
+/**
+ * `contextWindow`, при котором pi компактит ровно на `limit`:
+ * `shouldCompact` сравнивает с `contextWindow - reserveTokens`, поэтому окно
+ * получает резерв сверху. Резерв берётся из настроек pi на момент применения и
+ * сохраняется рядом с лимитом — иначе смена `reserveTokens` сдвигала бы порог
+ * незаметно.
+ */
+export function contextWindowFor(limit: number, reserveTokens: number): number {
+  const reserve = Number.isFinite(reserveTokens) && reserveTokens > 0 ? Math.round(reserveTokens) : DEFAULT_RESERVE_TOKENS;
+  return limit + reserve;
+}
+
+/** Форма `modelOverrides` для `models.json`: ровно то поле, которое читает pi. */
+export interface ContextOverrides {
+  providers: Record<string, { modelOverrides: Record<string, { contextWindow: number }> }>;
+}
+
+/** Патч оверрайдов для перечисленных id моделей (пустой список — пустой патч). */
+export function buildContextOverrides(provider: string, modelIds: readonly string[], contextWindow: number): ContextOverrides {
+  const modelOverrides: Record<string, { contextWindow: number }> = {};
+  for (const id of modelIds) modelOverrides[id] = { contextWindow };
+  return { providers: { [provider]: { modelOverrides } } };
 }
 
 /**
- * Состояние рычага между ходами: срабатывание по **пересечению** порога (а не
- * «пока выше порога»), защита от двойного запуска, отложенный повтор после
- * сбоя и сброс при смене лимита.
+ * Содержимое файла настройки. Версия 2 добавила `reserve` и `models`: чтобы
+ * автоприменение при старте не зависело от каталога моделей (его в этот момент
+ * ещё нет) и порог не съезжал при смене настроек pi.
  */
-export class ContextLimitGate {
-  private lastTokens: number | null = null;
-  private lastLimit: number | undefined;
-  private pending = false;
-  private suppressedUntilTokens: number | null = null;
-
-  /**
-   * Пора компактить? `true` — и гейт защёлкивается: повторный `turn_end` до
-   * ответа компакции не запустит вторую (снимается через `onCompacted` /
-   * `onFailed`).
-   */
-  shouldCompact(input: ContextGateInput): boolean {
-    if (input.limit !== this.lastLimit) {
-      // Лимит включили/сменили в живой сессии: прошлый замер относится к другой
-      // настройке. Например, включение на контексте 300k обязано сработать
-      // сразу, а не ждать, пока контекст «пересечёт» порог.
-      this.lastLimit = input.limit;
-      this.lastTokens = null;
-      this.suppressedUntilTokens = null;
-    }
-    if (input.limit === undefined || !input.compactionEnabled) {
-      this.lastTokens = input.tokens;
-      return false;
-    }
-    if (this.pending) return false;
-    const tokens = input.tokens;
-    if (tokens === null) return false; // оценка недоступна (сразу после компакции)
-    if (this.suppressedUntilTokens !== null) {
-      if (tokens < this.suppressedUntilTokens) {
-        this.lastTokens = tokens;
-        return false;
-      }
-      // Карантин снят ростом контекста: решение — по факту «выше порога».
-      // Без сброса `lastTokens` пересечение осталось бы в прошлом (контекст
-      // вырос мимо порога, пока мы ждали), и рычаг замолчал бы навсегда.
-      this.suppressedUntilTokens = null;
-      this.lastTokens = null;
-    }
-    // Первый замер для текущего лимита (старт сессии, включение в живой
-    // сессии) — решение по факту «выше порога», а не «пересекли»: истории нет.
-    // Дальше — только по пересечению.
-    const crossed =
-      this.lastTokens === null
-        ? tokens > input.limit
-        : this.lastTokens <= input.limit && tokens > input.limit;
-    this.lastTokens = tokens;
-    if (!crossed) return false;
-    this.pending = true;
-    return true;
-  }
-
-  /** Компакция завершилась: следующее решение — по новой оценке контекста. */
-  onCompacted(): void {
-    this.pending = false;
-    this.lastTokens = null;
-    this.suppressedUntilTokens = null;
-  }
-
-  /** Компакция сорвалась: повтор не раньше `REARM_DELTA_TOKENS` роста. */
-  onFailed(tokens: number | null): void {
-    this.pending = false;
-    this.suppressedUntilTokens = tokens === null ? null : tokens + REARM_DELTA_TOKENS;
-  }
-}
-
-/** Содержимое файла настройки. Версия — чтобы старый файл не читался как новый. */
 export interface ContextLimitFile {
-  version: 1;
+  version: 2;
   limit?: number;
+  reserve?: number;
+  models?: string[];
+}
+
+export interface ContextLimitState {
+  limit?: number;
+  reserve: number;
+  models: string[];
+  /** Файл содержит значение вне диапазона или нечитаемое поле. */
+  error?: "syntax" | "range";
 }
 
 /**
- * Прочитать настройку. Нет файла / битый / мусор в поле — рычаг выключен
- * (молча: файл наш вспомогательный, падать из-за него нельзя).
+ * Прочитать настройку. Нет файла / битый JSON — рычаг выключен (молча: файл
+ * наш вспомогательный, падать из-за него нельзя). Значение вне диапазона
+ * отдаётся как `error`, чтобы команда статуса могла сказать правду.
  */
-export function loadContextLimitFile(path: string): ParsedContextLimit {
+export function loadContextLimitState(path: string): ContextLimitState {
+  const empty: ContextLimitState = { reserve: DEFAULT_RESERVE_TOKENS, models: [] };
   let raw: string;
   try {
     raw = readFileSync(path, "utf8");
   } catch {
-    return {};
+    return empty;
   }
   let parsed: unknown;
   try {
     parsed = JSON.parse(raw);
   } catch {
-    return {};
+    return empty;
   }
-  const value = (parsed as ContextLimitFile | null)?.limit;
-  if (typeof value !== "number" || !Number.isFinite(value)) return {};
-  return parseContextLimit(String(Math.round(value)));
+  const file = parsed as ContextLimitFile | null;
+  const models = Array.isArray(file?.models)
+    ? file!.models.filter((id): id is string => typeof id === "string" && id.length > 0)
+    : [];
+  const reserve =
+    typeof file?.reserve === "number" && Number.isFinite(file.reserve) && file.reserve > 0
+      ? Math.round(file.reserve)
+      : DEFAULT_RESERVE_TOKENS;
+  if (typeof file?.limit !== "number" || !Number.isFinite(file.limit)) return { reserve, models };
+  const parsedLimit = parseContextLimit(String(Math.round(file.limit)));
+  if (parsedLimit.error) return { reserve, models, error: parsedLimit.error };
+  return { limit: parsedLimit.limit, reserve, models };
 }
 
-/** Записать настройку атомарно (`undefined` — выключить). */
-export function saveContextLimitFile(path: string, limit: number | undefined): void {
-  const payload: ContextLimitFile = limit === undefined ? { version: 1 } : { version: 1, limit };
+/** Записать настройку атомарно (`limit: undefined` — выключить). */
+export function saveContextLimitState(
+  path: string,
+  state: { limit?: number; reserve?: number; models?: readonly string[] },
+): void {
+  const payload: ContextLimitFile =
+    state.limit === undefined
+      ? { version: 2 }
+      : {
+          version: 2,
+          limit: state.limit,
+          reserve: state.reserve ?? DEFAULT_RESERVE_TOKENS,
+          models: [...(state.models ?? [])],
+        };
   const tmp = `${path}.${process.pid}.tmp`;
   writeFileSync(tmp, `${JSON.stringify(payload)}\n`, { mode: 0o600 });
   try {

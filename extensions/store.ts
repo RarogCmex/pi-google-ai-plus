@@ -33,6 +33,7 @@ import {
   type ModelsJson,
   type OwnedState,
 } from "./merge-models.ts";
+import { buildContextOverrides, contextWindowFor, loadContextLimitState, type ContextOverrides } from "./context-limit.ts";
 
 export const PROVIDER = "google";
 
@@ -54,6 +55,8 @@ export interface StorePaths {
   backupFile: string;
   /** Файл живого обнаружения (тикет 12): найденные модели + отчёт. */
   discoveredFile: string;
+  /** Настройка лимита контекста (ранняя авто-компакция). */
+  contextFile: string;
 }
 
 export function storePaths(baseDir: string = getAgentDir(), overridesFile: string = DEFAULT_OVERRIDES_FILE): StorePaths {
@@ -64,6 +67,7 @@ export function storePaths(baseDir: string = getAgentDir(), overridesFile: strin
     stateFile: join(baseDir, "google-ai-plus-models.json"),
     backupFile: `${modelsJson}.bak-pi-google-ai-plus`,
     discoveredFile: join(baseDir, "google-ai-plus-discovered.json"),
+    contextFile: join(baseDir, "google-ai-plus-context.json"),
   };
 }
 
@@ -75,6 +79,10 @@ export function modelsJsonPath(): string {
 }
 export function stateFilePath(): string {
   return storePaths().stateFile;
+}
+/** Файл настройки лимита контекста — тот же каталог конфига pi. */
+export function contextFilePath(): string {
+  return storePaths().contextFile;
 }
 
 function readJson(path: string): unknown | undefined {
@@ -151,19 +159,35 @@ export function loadDiscoveryReport(paths: StorePaths = storePaths()): Discovery
 }
 
 /**
+ * Оверрайды лимита контекста из файла настройки. Пустой патч — рычаг выключен
+ * или в файле нет списка моделей (тогда применять нечего: id берутся из
+ * каталога pi в живой сессии, а не угадываются).
+ */
+export function loadContextOverrides(paths: StorePaths = storePaths()): ContextOverrides {
+  const state = loadContextLimitState(paths.contextFile);
+  if (state.limit === undefined || state.models.length === 0) return { providers: {} };
+  return buildContextOverrides(PROVIDER, state.models, contextWindowFor(state.limit, state.reserve));
+}
+
+/**
  * Применить оверрайды к `models.json` и обновить леджер. Идемпотентно.
  * Желаемое состояние — оверрайд-файл пакета плюс найденные живым обнаружением
  * модели; обе части под одним леджером владения. Курированное важнее
  * найденного: оверрайд-файл мержится ПОВЕРХ discovered (исследование 10, §2 —
  * голая `{id}` из discovered раньше затирала полноценную карточку: mergeModelsJson
  * источник, и порядок был выбран наоборот).
+ * Лимит контекста — третий слой, самый верхний: это наше живое значение, и оно
+ * обязано победить любую статику (при `off` записей нет, и леджер вычищает
+ * прежние — это и есть откат).
  * `overwrite: false` (автоприменение) — конфликтные записи пропускаются;
  * `overwrite: true` (явная команда с `force`) — перезаписываются.
  */
 export function applyFiles(overwrite: boolean, paths: StorePaths = storePaths()): ApplyFilesResult {
   const overrides = loadOverrides(paths);
   const discovered = loadDiscovered(paths).desired;
-  const desired = discovered.providers ? mergeModelsJson(discovered, overrides).merged : overrides;
+  const context = loadContextOverrides(paths) as unknown as ModelsJson;
+  const staticDesired = discovered.providers ? mergeModelsJson(discovered, overrides).merged : overrides;
+  const desired = context.providers ? mergeModelsJson(staticDesired, context).merged : staticDesired;
   const target = (readJson(paths.modelsJson) ?? {}) as ModelsJson;
   const ledger = loadState(paths);
 

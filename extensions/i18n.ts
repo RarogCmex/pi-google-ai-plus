@@ -118,8 +118,16 @@ export const MESSAGES = {
     ru: "Лимит контекста: выключен (включить: /google-ai-plus context 200k)",
   },
   contextStatusOn: {
-    en: "Context cap: {limit} tokens — compaction fires when the estimate crosses it",
-    ru: "Лимит контекста: {limit} токенов — компакция срабатывает при пересечении порога",
+    en: "Context cap: {limit} tokens — pi compacts itself when the context crosses it",
+    ru: "Лимит контекста: {limit} токенов — pi сам компактит при пересечении",
+  },
+  contextNoModels: {
+    en: "No chat models found for provider «{provider}» — nothing to cap",
+    ru: "Не нашёл чат-моделей провайдера «{provider}» — сужать нечего",
+  },
+  contextConflictsNote: {
+    en: "; {n} entries left untouched (edited by hand — rerun with /google-ai-plus apply force)",
+    ru: "; {n} записей не тронуты (правлены руками — повторить: /google-ai-plus apply force)",
   },
   contextInvalidSyntax: {
     en: "Cannot parse «{value}»: use 200k, 200000 or off",
@@ -130,28 +138,16 @@ export const MESSAGES = {
     ru: "«{value}» вне диапазона: {min}..{max} токенов",
   },
   contextSaveFailed: {
-    en: "Could not save the context cap: {error}",
-    ru: "Не смогла сохранить лимит контекста: {error}",
+    en: "Could not apply the context cap: {error}",
+    ru: "Не смогла применить лимит контекста: {error}",
   },
   contextEnabled: {
-    en: "Context cap: {limit} tokens (saved to {path})",
-    ru: "Лимит контекста: {limit} токенов (сохранён в {path})",
+    en: "Context cap: {limit} tokens for {models} models (window {window}, saved to {path}){conflicts}",
+    ru: "Лимит контекста: {limit} токенов для {models} моделей (окно {window}, сохранён в {path}){conflicts}",
   },
   contextDisabled: {
-    en: "Context cap: off (saved to {path})",
-    ru: "Лимит контекста: выключен (сохранён в {path})",
-  },
-  contextCompacting: {
-    en: "Context {tokens} over the {limit} cap — compacting",
-    ru: "Контекст {tokens} выше лимита {limit} — компактирую",
-  },
-  contextCompacted: {
-    en: "Compaction done: the next turn starts below the {limit} cap",
-    ru: "Компакция прошла: следующий ход стартует ниже лимита {limit}",
-  },
-  contextCompactFailed: {
-    en: "Compaction failed: {error}. The cap will retry after 20k tokens of growth",
-    ru: "Компакция сорвалась: {error}. Лимит повторит попытку после роста на 20k токенов",
+    en: "Context cap: off, model windows restored (saved to {path}){conflicts}",
+    ru: "Лимит контекста: выключен, окна моделей восстановлены (сохранён в {path}){conflicts}",
   },
 
   // ── Прокси (тикеты 10/11/16) ─────────────────────────────────────────
@@ -290,10 +286,6 @@ export const MESSAGES = {
   metricsGroupDegenerateResponses: {
     en: "degenerate responses: {n}",
     ru: "дегенеративных ответов: {n}",
-  },
-  metricsGroupContextCompactions: {
-    en: "context compactions: {n}",
-    ru: "компакций по лимиту: {n}",
   },
   proxyUndiciNotFound: {
     en: "could not locate pi's undici (bases: {bases})",

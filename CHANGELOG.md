@@ -3,14 +3,18 @@
 ## Unreleased
 
 - **Лимит контекста для авто-компакции** (`/google-ai-plus context 200k`,
-  `GOOGLE_CONTEXT_LIMIT`): рычаг включает встроенную компакцию pi раньше её
-  штатного порога (`contextWindow - reserveTokens`, у Gemini 4 это ~1M) — по
-  пересечению порога на `turn_end`, через `ctx.compact()`. По умолчанию
-  выключен. Причины и цифры — `research/06-context-limit-2026-11-27.md`:
-  у Gemini 4 нет явного prompt-кэша, цена хода линейна по промпту, мисс на
-  300k = $0.9; 150K — дефолт Anthropic, 200k — оптимум по замерам на Gemini.
-  `customInstructions` не передаются: встроенный промпт pi уже требует
-  сохранять пути/имена/ошибки и file-ops.
+  `GOOGLE_CONTEXT_LIMIT`): рычаг заставляет встроенную компакцию pi срабатывать
+  раньше её штатного порога (`contextWindow - reserveTokens`, у Gemini 4 это
+  ~1M). Механика — оверрайд `contextWindow` в `<agentDir>/models.json` (окно =
+  лимит + `reserveTokens`) под леджером владения: компакцию и продолжение
+  делает сам pi, записи убираются `context off` / `rollback`. Живое
+  применение — `modelRegistry.refresh()` + переустановка текущей модели.
+  По умолчанию выключен. Причины и цифры —
+  `research/06-context-limit-2026-11-27.md`: у Gemini 4 нет явного prompt-кэша,
+  цена хода линейна по промпту, мисс на 300k = $0.9; 150K — дефолт Anthropic,
+  200k — оптимум по замерам на Gemini. Первая версия звала `ctx.compact()` из
+  `turn_end` — после компакции ход обрывался: `AgentSession.compact()`
+  начинается с `abort()` прогона, а extension API не умеет продолжать.
 - **402 «prepayment credits are depleted» — в диалект ротации.** Статус `402`
   раньше не попадал в буфер решений ротации (`ROTATABLE_STATUSES`), поэтому
   ответ уходил в пи как успешная доставка: ключ без баланса оставался липким,

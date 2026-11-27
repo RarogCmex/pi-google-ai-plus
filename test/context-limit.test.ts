@@ -1,10 +1,11 @@
 /**
- * Тесты шва «лимит контекста» (research/06): разбор настройки, файл настройки
- * во временном каталоге, гейт срабатывания между ходами.
+ * Тесты шва «лимит контекста» (research/06): разбор значения, арифметика окна,
+ * патч `modelOverrides`, файл настройки во временном каталоге.
  *
- * Решение гейта — данные, а не pi: проверяем ровно те случаи, которые в живом
- * прогоне ломаются молча (включение на уже большом контексте, сбой компакции,
- * двойной `turn_end`, выключенная компакция в pi).
+ * Рычаг работает через `contextWindow` модели, а не через `ctx.compact()`:
+ * компакцию делает сам pi, поэтому проверяем именно те числа и форму данных,
+ * которые pi потом прочитает из `models.json`. Ошибка здесь молча даёт не тот
+ * порог (например, забытый `reserveTokens` — компакцию на 16k раньше).
  * Запуск: node test/context-limit.test.ts
  */
 import assert from "node:assert/strict";
@@ -12,14 +13,15 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
-  ContextLimitGate,
+  DEFAULT_RESERVE_TOKENS,
   MAX_CONTEXT_LIMIT,
   MIN_CONTEXT_LIMIT,
-  REARM_DELTA_TOKENS,
+  buildContextOverrides,
+  contextWindowFor,
   formatTokenCount,
-  loadContextLimitFile,
+  loadContextLimitState,
   parseContextLimit,
-  saveContextLimitFile,
+  saveContextLimitState,
 } from "../extensions/context-limit.ts";
 
 function freshDir(tag: string): string {
@@ -33,9 +35,8 @@ function freshDir(tag: string): string {
   assert.deepEqual(parseContextLimit("200k"), { limit: 200_000 });
   assert.deepEqual(parseContextLimit("200K"), { limit: 200_000 });
   assert.deepEqual(parseContextLimit(" 150k "), { limit: 150_000 });
-  assert.deepEqual(parseContextLimit("200,5k"), { limit: 200_500 }, "дробная доля k через запятую");
+  assert.deepEqual(parseContextLimit("200,5k"), { limit: 200_500 });
   assert.deepEqual(parseContextLimit("200000"), { limit: 200_000 });
-  assert.deepEqual(parseContextLimit("200k"), parseContextLimit("200K"), "регистр не важен");
 }
 
 // 1.2 Выключение: off/none/disable/0/пусто и отсутствие значения.
@@ -51,8 +52,8 @@ function freshDir(tag: string): string {
   assert.deepEqual(parseContextLimit("две сотни"), { error: "syntax" });
   assert.deepEqual(parseContextLimit("-200k"), { error: "syntax" });
   assert.deepEqual(parseContextLimit("1e6"), { error: "syntax" });
-  assert.deepEqual(parseContextLimit("10k"), { error: "range" }, "ниже пола — работа ради работы");
   assert.deepEqual(parseContextLimit("2m"), { error: "syntax" }, "суффикс только k");
+  assert.deepEqual(parseContextLimit("10k"), { error: "range" }, "ниже пола — работа ради работы");
   assert.deepEqual(parseContextLimit(String(MAX_CONTEXT_LIMIT + 1)), { error: "range" });
   assert.deepEqual(parseContextLimit(String(MIN_CONTEXT_LIMIT)), { limit: MIN_CONTEXT_LIMIT }, "границы включаются");
   assert.deepEqual(parseContextLimit(String(MAX_CONTEXT_LIMIT)), { limit: MAX_CONTEXT_LIMIT });
@@ -66,101 +67,87 @@ function freshDir(tag: string): string {
   assert.equal(formatTokenCount(900), "900");
 }
 
-/* ── 2. Файл настройки ──────────────────────────────────────────────────── */
+/* ── 2. Окно: порог pi должен выйти ровно в лимит ──────────────────────── */
 
-// 2.1 Запись/чтение, выключение, отсутствие файла, битый JSON, мусор в поле.
+// 2.1 `shouldCompact` pi сравнивает с `contextWindow - reserveTokens`, значит
+//     окно = лимит + резерв. Проверяем арифметику и вырожденные резервы.
+{
+  assert.equal(contextWindowFor(200_000, 16_384), 216_384);
+  assert.equal(contextWindowFor(200_000, 32_000), 232_000);
+  assert.equal(contextWindowFor(200_000, 0), 200_000 + DEFAULT_RESERVE_TOKENS, "нулевой резерв — дефолт pi");
+  assert.equal(contextWindowFor(200_000, -5), 200_000 + DEFAULT_RESERVE_TOKENS, "отрицательный — дефолт");
+  assert.equal(contextWindowFor(200_000, Number.NaN), 200_000 + DEFAULT_RESERVE_TOKENS, "NaN — дефолт");
+  assert.equal(contextWindowFor(200_000, 16_384.7), 216_385, "дробный резерв округляется");
+}
+
+// 2.2 Патч оверрайдов — ровно то поле, которое читает pi (`modelOverrides[id].contextWindow`).
+{
+  const patch = buildContextOverrides("google", ["gemini-4-neon", "gemini-4-hydrogen"], 216_384);
+  assert.deepEqual(patch, {
+    providers: {
+      google: {
+        modelOverrides: {
+          "gemini-4-neon": { contextWindow: 216_384 },
+          "gemini-4-hydrogen": { contextWindow: 216_384 },
+        },
+      },
+    },
+  });
+}
+
+// 2.3 Пустой список моделей — пустой патч (а не «окно для всех»).
+{
+  assert.deepEqual(buildContextOverrides("google", [], 216_384), { providers: { google: { modelOverrides: {} } } });
+}
+
+/* ── 3. Файл настройки ──────────────────────────────────────────────────── */
+
+// 3.1 Запись/чтение полного состояния, отсутствие файла, выключение.
 {
   const dir = freshDir("file");
   const path = join(dir, "google-ai-plus-context.json");
-  assert.deepEqual(loadContextLimitFile(path), {}, "файла нет — выключено");
+  assert.deepEqual(loadContextLimitState(path), { reserve: DEFAULT_RESERVE_TOKENS, models: [] }, "файла нет");
 
-  saveContextLimitFile(path, 200_000);
-  assert.deepEqual(JSON.parse(readFileSync(path, "utf8")), { version: 1, limit: 200_000 });
-  assert.deepEqual(loadContextLimitFile(path), { limit: 200_000 });
+  saveContextLimitState(path, { limit: 200_000, reserve: 16_384, models: ["gemini-4-neon"] });
+  assert.deepEqual(JSON.parse(readFileSync(path, "utf8")), {
+    version: 2,
+    limit: 200_000,
+    reserve: 16_384,
+    models: ["gemini-4-neon"],
+  });
+  assert.deepEqual(loadContextLimitState(path), { limit: 200_000, reserve: 16_384, models: ["gemini-4-neon"] });
 
-  saveContextLimitFile(path, undefined);
-  assert.deepEqual(loadContextLimitFile(path), {}, "off стирает значение");
-
-  writeFileSync(path, "{ битый");
-  assert.deepEqual(loadContextLimitFile(path), {}, "битый файл не роняет");
-
-  writeFileSync(path, JSON.stringify({ version: 1, limit: "двести" }));
-  assert.deepEqual(loadContextLimitFile(path), {}, "строка в limit — выключено");
-
-  writeFileSync(path, JSON.stringify({ version: 1, limit: 10 }));
-  assert.deepEqual(loadContextLimitFile(path), { error: "range" }, "вне диапазона — лимит выключен, причина видна вызывающему");
+  saveContextLimitState(path, {});
+  assert.deepEqual(loadContextLimitState(path), { reserve: DEFAULT_RESERVE_TOKENS, models: [] }, "off стирает всё");
   rmSync(dir, { recursive: true, force: true });
 }
 
-/* ── 3. Гейт: когда компактить ──────────────────────────────────────────── */
-
-const enabled = { compactionEnabled: true };
-
-// 3.1 Выключенный лимит и выключенная в pi компакция — никогда.
+// 3.2 Терпимость к чужому содержимому: битый JSON, старая версия, мусор в полях.
 {
-  const gate = new ContextLimitGate();
-  assert.equal(gate.shouldCompact({ tokens: 900_000, limit: undefined, compactionEnabled: true }), false);
-  assert.equal(gate.shouldCompact({ tokens: 900_000, limit: 200_000, compactionEnabled: false }), false);
-  assert.equal(gate.shouldCompact({ tokens: null, limit: 200_000, ...enabled }), false, "оценки нет");
-}
+  const dir = freshDir("tolerant");
+  const path = join(dir, "google-ai-plus-context.json");
 
-// 3.2 Срабатывание по пересечению, а не «пока выше порога».
-{
-  const gate = new ContextLimitGate();
-  assert.equal(gate.shouldCompact({ tokens: 150_000, limit: 200_000, ...enabled }), false, "ниже порога");
-  assert.equal(gate.shouldCompact({ tokens: 190_000, limit: 200_000, ...enabled }), false, "ещё ниже");
-  assert.equal(gate.shouldCompact({ tokens: 205_000, limit: 200_000, ...enabled }), true, "пересекли — пора");
-  gate.onCompacted();
-  assert.equal(gate.shouldCompact({ tokens: 30_000, limit: 200_000, ...enabled }), false, "после компакции тихо");
-  assert.equal(gate.shouldCompact({ tokens: 210_000, limit: 200_000, ...enabled }), true, "следующий цикл");
-}
+  writeFileSync(path, "{ битый");
+  assert.deepEqual(loadContextLimitState(path), { reserve: DEFAULT_RESERVE_TOKENS, models: [] }, "битый файл не роняет");
 
-// 3.3 Двойной `turn_end` до ответа компакции не запускает вторую.
-{
-  const gate = new ContextLimitGate();
-  assert.equal(gate.shouldCompact({ tokens: 205_000, limit: 200_000, ...enabled }), true);
-  assert.equal(gate.shouldCompact({ tokens: 206_000, limit: 200_000, ...enabled }), false, "уже в работе");
-}
+  // v1: только limit — миграцию делает session_start, чтение обязано работать.
+  writeFileSync(path, JSON.stringify({ version: 1, limit: 200_000 }));
+  assert.deepEqual(loadContextLimitState(path), { limit: 200_000, reserve: DEFAULT_RESERVE_TOKENS, models: [] });
 
-// 3.4 Включение лимита на уже большом контексте срабатывает сразу (иначе ждать
-//     «пересечения» пришлось бы вечно).
-{
-  const gate = new ContextLimitGate();
-  assert.equal(gate.shouldCompact({ tokens: 350_000, limit: undefined, compactionEnabled: true }), false);
-  assert.equal(gate.shouldCompact({ tokens: 350_000, limit: 200_000, ...enabled }), true, "смена лимита — пересчёт");
-}
-
-// 3.5 Смена лимита в другую сторону тоже пересчитывается.
-{
-  const gate = new ContextLimitGate();
-  assert.equal(gate.shouldCompact({ tokens: 150_000, limit: 200_000, ...enabled }), false);
-  assert.equal(gate.shouldCompact({ tokens: 150_000, limit: 120_000, ...enabled }), true, "порог опустили — уже выше");
-}
-
-// 3.6 Сбой компакции: повтор не раньше REARM_DELTA_TOKENS роста.
-{
-  const gate = new ContextLimitGate();
-  assert.equal(gate.shouldCompact({ tokens: 205_000, limit: 200_000, ...enabled }), true);
-  gate.onFailed(205_000);
-  assert.equal(gate.shouldCompact({ tokens: 210_000, limit: 200_000, ...enabled }), false, "сразу — нет");
-  assert.equal(
-    gate.shouldCompact({ tokens: 205_000 + REARM_DELTA_TOKENS - 1, limit: 200_000, ...enabled }),
-    false,
-    "чуть выросло — ещё нет",
+  writeFileSync(path, JSON.stringify({ version: 2, limit: 200_000, reserve: "много", models: [1, "gemini-4-neon", null] }));
+  assert.deepEqual(
+    loadContextLimitState(path),
+    { limit: 200_000, reserve: DEFAULT_RESERVE_TOKENS, models: ["gemini-4-neon"] },
+    "мусор в reserve/models отбрасывается по одному",
   );
-  assert.equal(
-    gate.shouldCompact({ tokens: 205_000 + REARM_DELTA_TOKENS, limit: 200_000, ...enabled }),
-    true,
-    "выросло на REARM — пробуем снова",
-  );
-}
 
-// 3.7 `null` сразу после компакции не сбрасывает историю замеров.
-{
-  const gate = new ContextLimitGate();
-  assert.equal(gate.shouldCompact({ tokens: 190_000, limit: 200_000, ...enabled }), false);
-  assert.equal(gate.shouldCompact({ tokens: null, limit: 200_000, ...enabled }), false);
-  assert.equal(gate.shouldCompact({ tokens: 205_000, limit: 200_000, ...enabled }), true, "пересечение всё равно видно");
+  writeFileSync(path, JSON.stringify({ version: 2, limit: 10, models: ["gemini-4-neon"] }));
+  assert.deepEqual(
+    loadContextLimitState(path),
+    { reserve: DEFAULT_RESERVE_TOKENS, models: ["gemini-4-neon"], error: "range" },
+    "вне диапазона — лимит выключен, причина видна вызывающему",
+  );
+  rmSync(dir, { recursive: true, force: true });
 }
 
 console.log("context-limit: все проверки прошли");
