@@ -734,8 +734,16 @@ export function withKeyRotation(target: DispatchTarget, options: RotationLayerOp
 export const RETRYABLE_STATUSES: readonly number[] = [429, 500, 502, 503, 504];
 
 export interface TransportRetryConfig {
-  /** Повторы сверх первой попытки. */
+  /** Повторы сверх первой попытки для 4xx-класса (429 — квота/рейт-лимит на ключ). */
   maxRetries: number;
+  /**
+   * Повторы сверх первой попытки для 5xx-класса (500/502/503/504). По умолчанию
+   * = `maxRetries`. `503 «high demand»` — это перегрузка СЕРВЕРА: она держится
+   * дольше, чем бакет ключа, а ретрай-after Google в этом случае не отдаёт.
+   * Отдельный, более длинный бюджет 5xx выживает пик, не растягивая 429
+   * (у которого исчерпанная квота `limit: 0` — постоянная, повторять дорого).
+   */
+  maxServerRetries?: number;
   /** Стартовая задержка экспоненциального отката, мс. */
   minDelayMs: number;
   /** Потолок задержки (в том числе для `retry-after`), мс. */
@@ -774,14 +782,15 @@ export async function bufferRequestBody(body: unknown): Promise<unknown> {
 }
 
 /**
- * Задержка перед повтором: `retry-after-ms`/`retry-after` NIM уважается, но не ниже
- * `minDelayMs` (живой NIM заголовки в 429 не даёт вовсе, а рейт-лимит плавает —
- * слишком частые повторы только кормят ограничитель); потолок — `maxDelayMs`.
- * Без заголовка — плоская задержка `minDelayMs` на каждый повтор.
+ * Задержка перед повтором: экспоненциальный откат `minDelayMs * 2^(attempt-1)`
+ * (attempt считается с 1), `retry-after-ms`/`retry-after`/HTTP-дата уважаются,
+ * если они БОЛЬШЕ экспоненты; всё снизу ограничено `minDelayMs`, сверху —
+ * `maxDelayMs`. Так 503 «high demand» переживает пик (2→4→8→16→30 с), а не
+ * долбит сервер плоским коротким интервалом.
  */
 export function resolveRetryDelayMs(
   headers: Record<string, string>,
-  _attempt: number,
+  attempt: number,
   config: { minDelayMs: number; maxDelayMs: number },
   now: number = Date.now(),
 ): number {
@@ -802,7 +811,8 @@ export function resolveRetryDelayMs(
       }
     }
   }
-  const base = Math.max(fromHeader ?? config.minDelayMs, config.minDelayMs);
+  const exp = Math.min(config.minDelayMs * 2 ** Math.max(0, attempt - 1), config.maxDelayMs);
+  const base = Math.max(fromHeader ?? exp, exp);
   return Math.min(base, config.maxDelayMs);
 }
 
@@ -819,10 +829,13 @@ export function makeNvidiaRetryFunction(
   config: TransportRetryConfig,
 ): (err: unknown, context: RetryDecisionContext, callback: (err?: unknown) => void) => void {
   const statuses = config.statusCodes ?? RETRYABLE_STATUSES;
+  const serverBudget = config.maxServerRetries ?? config.maxRetries;
   return function retry(err: unknown, context: RetryDecisionContext, callback: (err?: unknown) => void): void {
     const statusCode = (err as { statusCode?: unknown } | undefined)?.statusCode;
     const isRetryableStatus = typeof statusCode === "number" && statuses.includes(statusCode);
-    if (!isRetryableStatus || context.state.counter > config.maxRetries) {
+    // 5xx (перегрузка сервера, 503 «high demand») живёт дольше 429 (бакет ключа).
+    const budget = typeof statusCode === "number" && statusCode >= 500 ? serverBudget : config.maxRetries;
+    if (!isRetryableStatus || context.state.counter > budget) {
       callback(err);
       return;
     }
@@ -836,7 +849,8 @@ export function makeNvidiaRetryFunction(
 /** Настройки для штатного повторителя ундичи (`RetryAgent`/`RetryHandler`). */
 export function buildRetryAgentOptions(config: TransportRetryConfig): Record<string, unknown> {
   return {
-    maxRetries: config.maxRetries,
+    // Штатный повторитель ундичи не должен обрезать 5xx раньше нашего бюджета.
+    maxRetries: Math.max(config.maxRetries, config.maxServerRetries ?? 0),
     statusCodes: [...(config.statusCodes ?? RETRYABLE_STATUSES)],
     // При исчерпании повторов хендлер получает настоящий ответ (429/5xx),
     // а не синтетическую ошибку — поведение без повтора сохранено.

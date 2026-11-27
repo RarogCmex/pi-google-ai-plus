@@ -206,11 +206,18 @@ let suppressedSwitchCount = 0;
 
 // Прозрачный транспортный повтор 429/5xx: короткие рейт-лимиты и шлюзовые
 // ошибки повторяются под наблюдателем, и pi с моделью их не видят.
-// Темп: `maxRetries: 3` — то есть до 4 попыток на ключ — с экспоненциальным
-// откатом 2 с → 30 с. Плоской задержки здесь нет; короткий нижний порог нужен
-// потому, что живой NIM заголовки в 429 не отдаёт, а рейт-лимит на аккаунт
-// плавает, так что опереться на retry-after нельзя.
-const TRANSPORT_RETRY = { maxRetries: 3, minDelayMs: 2_000, maxDelayMs: 30_000 } as const;
+// Задержка — ЭКСПОНЕНЦИАЛЬНЫЙ откат `minDelayMs * 2^(n-1)` с потолком `maxDelayMs`
+// (2с → 4 → 8 → 16 → 30с). Бюджеты раздельные: 429 (квота/рейт-лимит на ключ) —
+// короткий (`maxRetries`), чтобы не висеть на исчерпанной квоте `limit: 0`;
+// 5xx (500/502/503/504, «high demand»/перегрузка сервера) — длинный
+// (`maxServerRetries`): пик нагрузки Google держится дольше бакета ключа, а
+// retry-after в 503 не отдаётся вовсе. Обе ручки — через env.
+const TRANSPORT_RETRY = {
+  maxRetries: parseRetryAttempts(process.env.GOOGLE_TRANSPORT_RETRY_ATTEMPTS, 2),
+  maxServerRetries: parseRetryAttempts(process.env.GOOGLE_TRANSPORT_SERVER_RETRY_ATTEMPTS, 5),
+  minDelayMs: 2_000,
+  maxDelayMs: 30_000,
+};
 // Потолок попыток ротации на один запрос: квоты Google считаются на проект,
 // поэтому при массовом 429 обход большого пула не помогает, но стоит минуты
 // (каждый ключ — до четырёх транспортных повторов, плюс ожидание кулдауна).
@@ -223,6 +230,14 @@ const rotationMaxAttempts = parseMaxRotationAttempts(process.env.GOOGLE_ROTATION
 function transportRetryEnabled(): boolean {
   const raw = process.env.GOOGLE_TRANSPORT_RETRY?.trim().toLowerCase();
   return !(raw === "0" || raw === "false" || raw === "no" || raw === "off");
+}
+
+/** Разбор ручки бюджета повторов (1..12), дефолт — при мусоре/пустоте. */
+function parseRetryAttempts(raw: string | undefined, fallback: number): number {
+  if (raw === undefined) return fallback;
+  const n = Number.parseInt(raw.trim(), 10);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(1, Math.min(12, n));
 }
 
 // ── Ротация ключей NIM (тикет 15) ──────────────────────────────────────────────
@@ -720,7 +735,7 @@ function ensureTransportInstalled(): void {
                 t("retryScheduled", {
                   status: info.status,
                   attempt: info.attempt + 1,
-                  total: TRANSPORT_RETRY.maxRetries + 1,
+                  total: (info.status >= 500 ? TRANSPORT_RETRY.maxServerRetries : TRANSPORT_RETRY.maxRetries) + 1,
                   seconds,
                 }),
                 "info",
@@ -1197,7 +1212,7 @@ export default function piGoogleAiPlus(pi: ExtensionAPI): void {
             : t("statusProxyNotConfigured");
       const retryState = proxyState.configured || keyPool.hasSource() || proxyPool.hasSource()
         ? transportRetryEnabled()
-          ? t("statusRetryOn", { count: TRANSPORT_RETRY.maxRetries })
+          ? t("statusRetryOn", { count: TRANSPORT_RETRY.maxServerRetries })
           : t("statusRetryOff")
         : undefined;
       const metricsState = metricsSummary();
