@@ -90,6 +90,13 @@ pi /login google          # или GEMINI_API_KEY=… в окружении
 `GOOGLE_ROTATION_MAX_ATTEMPTS`, и в живой сессии — `/google-ai-plus keys off` /
 `keys on`.
 
+Транспортный повтор (прозрачный, под наблюдателем): задержка — экспоненциальный
+откат `2→4→8→16→30 с` (`retry-after` уважается, если больше). Бюджеты раздельные:
+`429` (квота/рейт-лимит на ключ) — `GOOGLE_TRANSPORT_RETRY_ATTEMPTS` (по умолч. 2);
+`5xx` включая `503 «high demand»` (перегрузка сервера) —
+`GOOGLE_TRANSPORT_SERVER_RETRY_ATTEMPTS` (по умолч. 5), чтобы пик нагрузки Google
+переживал ход, а не убивал его. Значения 1..12.
+
 ## Пул прокси
 
 Файл по умолчанию — `<agentDir>/google-proxies.json`:
