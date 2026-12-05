@@ -50,6 +50,9 @@
       "extensions/pi-google-ai-plus.ts"
     ]
   },
+  "dependencies": {
+    "@rarogcmex/pi-egress-core": "github:RarogCmex/pi-egress-core#v0.1.0"
+  },
   "peerDependencies": {
     "@earendil-works/pi-coding-agent": "*"
   },

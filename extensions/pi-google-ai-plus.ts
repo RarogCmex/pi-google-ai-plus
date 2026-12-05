@@ -44,8 +44,14 @@
  * (на старте сессии или при выборе); на не-`nvidia` сессиях расширение себя не проявляет.
  */
 import { appendFileSync, chmodSync, copyFileSync, readFileSync, writeFileSync } from "node:fs";
-import { realpathSync } from "node:fs";
-import { createRequire } from "node:module";
+import { dirname } from "node:path";
+import {
+  HUB_PRIORITIES,
+  createBareProxyAgent,
+  getOrCreateDispatcherHub,
+  resolvePiUndici as coreResolvePiUndici,
+  type UndiciModuleLike,
+} from "@rarogcmex/pi-egress-core";
 import { type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { agentFile, applyFiles, contextFilePath, loadState, loadDiscoveryReport, rollbackFiles, writeDiscovered, modelsJsonPath, stateFilePath } from "./store.ts";
 import { parseModelsResponse, classifyDiscovery, isAddableFamily, isChatModel } from "./discovery.ts";
@@ -102,7 +108,6 @@ import {
   describeProxyFailure,
   describeEndpointFailure,
   formatDiagnostic,
-  markDispatcher,
   GOOGLE_ORIGIN,
   getGoogleDirectDispatcher,
   getProxyEndpointAgent,
@@ -328,6 +333,7 @@ function notifyRotationIntro(ui: { notify: Notifier }): void {
 // Та же форма, что у пула ключей: один победивший источник (инлайн / файл /
 // легаси-одиночка), горячая перезагрузка, расширение файл не пишет.
 const proxyPool = new ProxyPool({
+  agentDir: dirname(agentFile(DEFAULT_PROXIES_FILE_NAME)),
   defaultPath: agentFile(DEFAULT_PROXIES_FILE_NAME),
   env: process.env as Record<string, string | undefined>,
   onWarn: (message) => proxyState.notify?.(message, "warning"),
@@ -339,8 +345,18 @@ const proxyRotator = new ProxyRotator();
 function proxySharedStateEnabled(): boolean {
   return !/^(0|false|no|off)$/i.test(process.env.GOOGLE_SHARED_PROXY?.trim() ?? "");
 }
-if (proxyPool.hasSource() && proxyPool.winningSource()?.kind !== "legacy" && proxySharedStateEnabled()) {
-  proxyRotator.attachSharedState(agentFile("google-proxies-state.json"));
+{
+  const winning = proxyPool.winningSource();
+  const isDirectEgress = winning?.kind === "egress" && winning.direct === true;
+  if (winning && winning.kind !== "legacy" && !isDirectEgress && proxySharedStateEnabled()) {
+    const sharedTarget = proxyPool.sharedStateTarget();
+    if (sharedTarget) {
+      proxyRotator.attachSharedState(sharedTarget.path, {
+        mode: sharedTarget.mode,
+        origin: sharedTarget.origin,
+      });
+    }
+  }
 }
 const proxyRotationState = {
   enabled: (() => {
@@ -353,10 +369,17 @@ function proxyDirectFallbackEnabled(): boolean {
   return raw === "1" || raw === "true" || raw === "yes" || raw === "on";
 }
 
-/** Пул (не легаси-одиночка) задан — ставится кольцо. */
+function isEgressDirect(): boolean {
+  const winning = proxyPool.winningSource();
+  return winning?.kind === "egress" && winning.direct === true;
+}
+
+/** Пул (не легаси-одиночка и не explicit direct) задан — ставится кольцо. */
 function proxyPoolActive(): boolean {
-  if (!proxyPool.hasSource()) return false;
-  return proxyPool.winningSource()?.kind !== "legacy";
+  const winning = proxyPool.winningSource();
+  if (!winning || winning.kind === "legacy") return false;
+  if (winning.kind === "egress" && winning.direct) return false;
+  return true;
 }
 
 /** Display identity текущего эффективного pin (или «—»). */
@@ -532,33 +555,14 @@ async function authCheckKeyPool(keysToCheck: string[]): Promise<Map<string, KeyA
 }
 
 function resolvePiUndici(): { undici?: any; error?: string } {
-  // argv[1] может быть симлинком (например, ~/.local/bin/pi) — createRequire
-  // его не разворачивает, поэтому берём realpath.
-  const candidates: string[] = [];
-  if (process.argv[1]) {
-    candidates.push(process.argv[1]);
-    try {
-      candidates.push(realpathSync(process.argv[1]));
-    } catch {
-      // нет реального пути — пробуем как есть
-    }
-  }
-  const main = (process as unknown as { mainModule?: { filename?: string } }).mainModule;
-  if (main?.filename) candidates.push(main.filename);
-  for (const base of candidates) {
-    try {
-      const undici = createRequire(base)("undici");
-      if (undici?.Dispatcher && typeof undici.setGlobalDispatcher === "function") return { undici };
-    } catch {
-      // пробуем следующую базу
-    }
-  }
-  return { error: t("proxyUndiciNotFound", { bases: candidates.join(", ") || t("basesNone") }) };
+  const res = coreResolvePiUndici({ extraCandidates: [import.meta.url] });
+  if (res.undici) return { undici: res.undici };
+  return { error: res.error ?? t("proxyUndiciNotFound", { bases: t("basesNone") }) };
 }
 
-/** Транспорт активен по конфигурации (пул/прокси/ротация ключей). */
+/** Транспорт активен по конфигурации (пул/прокси/ротация ключей/egress direct). */
 function transportExpected(): boolean {
-  return proxyPoolActive() || !!proxyState.url || keyPool.hasSource();
+  return proxyPoolActive() || !!proxyState.url || keyPool.hasSource() || isEgressDirect();
 }
 
 /**
@@ -584,16 +588,63 @@ function verifyTransportInstalled(): boolean {
   return repaired;
 }
 
-/** Идемпотентная установка обёртки; безопасно вызывать перед каждым запросом. */
+/** Метаданные маршрута для `DispatcherHub` (`/egress status`). */
+function buildHubMeta(): Record<string, unknown> {
+  const winning = proxyPool.winningSource();
+  const ringMode = proxyPoolActive();
+  const egressDirect = isEgressDirect();
+  const pool = ringMode ? proxyPool.refresh() : [];
+  if (ringMode) proxyRotator.setPool(pool);
+  const pin = ringMode ? proxyRotator.effectivePin() : undefined;
+  const source = ringMode
+    ? proxyPool.describe()
+    : egressDirect
+      ? proxyPool.describe()
+      : proxyState.configured
+        ? "GOOGLE_PROXY"
+        : keyPool.hasSource()
+          ? keyPool.describe()
+          : "none";
+  return {
+    owner: "pi-google-ai-plus",
+    provider: PROVIDER,
+    source,
+    sourceKind: winning?.kind ?? (proxyState.configured ? "legacy" : "none"),
+    pin: pin ? maskProxy(pin) : proxyState.configured && proxyState.url ? maskProxy(proxyState.url) : undefined,
+    poolCount: ringMode ? pool.length : proxyState.configured ? 1 : 0,
+    rotation: proxyRotationState.enabled,
+    getStatus: () => {
+      const now = Date.now();
+      const exits = ringMode ? proxyRotator.statusFor(now) : [];
+      const currentPin = ringMode
+        ? proxyRotator.effectivePin()
+        : proxyState.configured && proxyState.url
+          ? proxyState.url.toString()
+          : undefined;
+      return {
+        owner: "pi-google-ai-plus",
+        provider: PROVIDER,
+        source,
+        pin: currentPin ? maskProxy(currentPin) : undefined,
+        rotation: proxyRotationState.enabled,
+        poolCount: exits.length || (proxyState.configured ? 1 : 0),
+        exits,
+      };
+    },
+  };
+}
+
+/** Идемпотентная установка обёртки через DispatcherHub; безопасно вызывать перед каждым запросом. */
 function ensureTransportInstalled(): void {
   if (proxyState.installError) return;
   const proxyReady = !!(proxyState.configured && proxyState.url);
   // Пул прокси (spec proxy-pool): кольцо ставится при пул-источнике;
   // легаси-одиночка идёт прежним путём `proxyUrl` (пул из одного).
   const ringMode = proxyPoolActive();
+  const egressDirect = isEgressDirect();
   // Пул ключей (тикет 15): обёртка ставится и без прокси, если пул задан.
   const poolPresent = keyPool.hasSource();
-  if (!ringMode && !proxyReady && !poolPresent) return; // без конфигурации поведение не меняется
+  if (!ringMode && !proxyReady && !poolPresent && !egressDirect) return; // без конфигурации поведение не меняется
   const { undici, error } = resolvePiUndici();
   if (!undici) {
     proxyState.installError = error;
@@ -733,42 +784,30 @@ function ensureTransportInstalled(): void {
         },
       }
     : undefined;
+  const hub = getOrCreateDispatcherHub();
   const result = ensureDispatcherInstalled(
     {
       getGlobalDispatcher: () => undici.getGlobalDispatcher(),
       setGlobalDispatcher: (d) => undici.setGlobalDispatcher(d),
+      Dispatcher: DispatcherBase,
       createProxyAgent: (url: URL) => {
-        // Тикет 05: socks5 обслуживает нативный Socks5ProxyAgent (ProxyAgent
-        // делегирует сам, ундичи ≥ 8). На старом ундичи без него бросаем
-        // понятную ошибку — кольцо карантинит выход и берёт соседа.
         if ((url.protocol === "socks5:" || url.protocol === "socks:") && !undici.Socks5ProxyAgent) {
           throw new Error(t("proxySocksUnsupported", { display: maskProxy(url) }));
         }
-        return new undici.ProxyAgent(url.toString());
+        return createBareProxyAgent(undici as UndiciModuleLike, url.toString());
       },
       createRetryAgent: (agent, retryOptions) => new undici.RetryAgent(agent, retryOptions),
-      adapt: (duck) => {
-        class SelectiveDispatcher extends DispatcherBase {
-          dispatch(opts: unknown, handler: unknown): boolean {
-            return duck.dispatch(opts, handler);
-          }
-          close(): Promise<void> {
-            return duck.close();
-          }
-          destroy(): Promise<void> {
-            return duck.destroy();
-          }
-        }
-        const instance = new SelectiveDispatcher();
-        markDispatcher(instance);
-        return instance;
-      },
     },
     {
       proxyUrl: !ringMode && proxyReady ? proxyState.url : undefined,
       proxyPool: proxyRing,
+      direct: egressDirect,
       requestTimeouts,
       rotation,
+      hub,
+      hubRouteId: "pi-google-ai-plus",
+      hubPriority: HUB_PRIORITIES.SPECIALIZED_PROVIDER,
+      hubMeta: buildHubMeta(),
       onObserved: (status, headers) => {
         metrics.noteResponse(status);
         debug("google-response", `status=${status}`, { status, headers });
@@ -912,6 +951,13 @@ async function preflightProxy(): Promise<void> {
 
 function initProxyFromEnv(): void {
   const winning = proxyPool.winningSource();
+  if (winning && winning.kind === "egress" && winning.direct) {
+    proxyRotator.setPool([]);
+    proxyState.configured = false;
+    debug("proxy-init", "egress direct", { source: proxyPool.describe() });
+    ensureTransportInstalled();
+    return;
+  }
   if (winning && winning.kind !== "legacy") {
     // Пул (инлайн/файл): разбираем сейчас, чтобы ошибки/предупреждения доехали
     // до интро; кольцо ставится в ensureTransportInstalled.
@@ -1865,7 +1911,7 @@ export default function piGoogleAiPlus(pi: ExtensionAPI): void {
   // Объявление — функцией (хостится выше `cmdProxy`, который её зовёт).
   async function cleanupDeadProxies(ctx: Parameters<Parameters<typeof pi.registerCommand>[1]["handler"]>[1]): Promise<void> {
     const source = proxyPool.winningSource();
-    if (!source || source.kind === "inline" || source.kind === "legacy") {
+    if (!source || (source.kind !== "file" && source.kind !== "defaultFile")) {
       ctx.ui.notify(t("proxyCleanupNoFile", { source: proxyPool.describe() }), "error");
       return;
     }

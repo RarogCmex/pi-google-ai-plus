@@ -12,9 +12,10 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "22.19"
-      # Типы pi не ставятся как обычная зависимость: плагин грузится pi, который
-      # алиасит `@earendil-works/*` на свои копии. Для CI ставим pi локально и
-      # линкуем её пакеты (link-pi.mjs умеет это через PI_ROOT).
+      # Ставим runtime- и dev-зависимости (`@rarogcmex/pi-egress-core`, `undici`),
+      # а затем ставим pi локально ради типов и общей копии `undici`.
+      - name: install dependencies
+        run: npm install --no-audit --no-fund
       - name: install pi for types
         run: npm install --no-save --no-audit --no-fund @earendil-works/pi-coding-agent
       # link-pi.mjs только для локальной машины: в CI пакет уже лежит в

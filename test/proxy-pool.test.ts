@@ -113,8 +113,8 @@ function writeProxiesFile(path: string, proxies: string[], mtimeOffsetMs = 0): v
   assert.equal(socksh.href, "socks5://u:p@host.example:35593", "socks5h → socks5");
   assert.equal(socksh.display, "host.example:35593");
 
-  // socks: — синоним socks5 (принимает и конструктор ундичи).
-  assert.equal(parseProxyEndpoint("socks://u:p@h:1080").href, "socks://u:p@h:1080");
+  // socks: — синоним socks5 (нормализуется в socks5 ядром pi-egress-core).
+  assert.equal(parseProxyEndpoint("socks://u:p@h:1080").href, "socks5://u:p@h:1080");
 
   // Прочие схемы по-прежнему ошибка разбора (story 40).
   for (const bad of ["ftp://1.2.3.4:21", "socks4://u:p@1.2.3.4:1080"]) {

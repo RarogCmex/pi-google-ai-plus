@@ -17,12 +17,13 @@
  * as junctions, which needs no administrator rights.
  */
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, realpathSync, rmSync, symlinkSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync } from "node:fs";
 import { homedir } from "node:os";
 import { delimiter, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const PI_PKG = "@earendil-works/pi-coding-agent";
+const EGRESS_CORE_PKG = "@rarogcmex/pi-egress-core";
 
 /**
  * [link name under node_modules, path under PI_ROOT]
@@ -107,7 +108,8 @@ if (roots.length > 1) {
   for (const other of roots.slice(1)) console.log(`         (ignored: ${other})`);
 }
 
-const nodeModules = join(dirname(dirname(fileURLToPath(import.meta.url))), "node_modules");
+const repoRoot = dirname(dirname(fileURLToPath(import.meta.url)));
+const nodeModules = join(repoRoot, "node_modules");
 let linked = 0;
 for (const [name, rel] of LINKS) {
   const target = join(PI_ROOT, rel);
@@ -120,6 +122,41 @@ for (const [name, rel] of LINKS) {
   rmSync(dest, { recursive: true, force: true });
   symlinkSync(target, dest, "junction");
   console.log(`link-pi: ${name} -> ${target}`);
+  linked++;
+}
+
+function isEgressCoreDir(dir) {
+  const pkgPath = join(dir, "package.json");
+  if (!existsSync(pkgPath) || !existsSync(join(dir, "dist", "index.js"))) return false;
+  try {
+    return JSON.parse(readFileSync(pkgPath, "utf8"))?.name === EGRESS_CORE_PKG;
+  } catch {
+    return false;
+  }
+}
+
+if (process.env.PI_EGRESS_CORE_ROOT && !isEgressCoreDir(process.env.PI_EGRESS_CORE_ROOT)) {
+  console.error(
+    `link-pi: PI_EGRESS_CORE_ROOT=${process.env.PI_EGRESS_CORE_ROOT} is not a built ${EGRESS_CORE_PKG} checkout.`,
+  );
+  process.exit(1);
+}
+
+const coreCandidates = process.env.PI_EGRESS_CORE_ROOT
+  ? [process.env.PI_EGRESS_CORE_ROOT]
+  : [
+      resolve(repoRoot, "..", "pi-egress-core"),
+      resolve(repoRoot, "..", "..", "pi-egress-core"),
+      resolve(repoRoot, "..", "..", "..", "pi-egress-core"),
+    ].filter(isEgressCoreDir);
+
+if (coreCandidates.length > 0) {
+  const target = coreCandidates[0];
+  const dest = join(nodeModules, EGRESS_CORE_PKG);
+  mkdirSync(dirname(dest), { recursive: true });
+  rmSync(dest, { recursive: true, force: true });
+  symlinkSync(target, dest, "junction");
+  console.log(`link-pi: ${EGRESS_CORE_PKG} -> ${target}`);
   linked++;
 }
 
