@@ -8,7 +8,9 @@
  */
 import assert from "node:assert/strict";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import http from "node:http";
 import { createRequire } from "node:module";
+import net from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -241,6 +243,89 @@ function makeCtx(notified: Array<{ msg: string; level?: string }>) {
     await commands["google-ai-plus"].handler("status", makeCtx(notified) as never);
     assert.ok(notified.some((n) => n.msg.includes("direct exit")), `status: ${JSON.stringify(notified)}`);
     assert.equal(existsSync(join(agentDir, "google-proxies-state.json")), false);
+
+    /* ── 3. Горячая перезагрузка egress.json: direct -> main -> direct ────── */
+    const connectHits: string[] = [];
+    const connectSrv = http.createServer((_req, res) => res.writeHead(405).end());
+    connectSrv.on("connect", (req, clientSocket) => {
+      connectHits.push(req.url ?? "");
+      clientSocket.write("HTTP/1.1 502 Bad Gateway\r\n\r\n");
+      clientSocket.destroy();
+    });
+    await new Promise<void>((resolve) => connectSrv.listen(0, "127.0.0.1", () => resolve()));
+    const proxyPort = (connectSrv.address() as net.AddressInfo).port;
+    const proxyHref = `http://127.0.0.1:${proxyPort}/`;
+
+    try {
+      // Переключаем egress.json с "direct" на пул "main"
+      writeFileSync(
+        egressPath,
+        JSON.stringify(
+          {
+            version: 1,
+            compatiblePluginDefault: "main",
+            pools: { main: [proxyHref] },
+            routes: { google: "main" },
+          },
+          null,
+          2,
+        ),
+        "utf8",
+      );
+
+      // before_provider_request переустанавливает маршрут на хабе
+      for (const h of handlers.before_provider_request ?? []) {
+        await h({ payload: {} }, makeCtx(notified));
+      }
+      const routeMain = hub.listRoutes().find((r) => r.id === "pi-google-ai-plus");
+      assert.ok(routeMain, "маршрут pi-google-ai-plus зарегистрирован после direct -> main");
+      assert.equal(routeMain.meta?.source, "egress.json (main)");
+      assert.equal(routeMain.meta?.poolCount, 1);
+
+      const fallbackBefore = fallbackHits.length;
+      await assert.rejects(undici.fetch(`${GOOGLE_ORIGIN}/v1beta/models`));
+      assert.equal(connectHits.length, 1, "после direct -> main запрос ушёл в пул main, а не в stale fallbackDelegate");
+      assert.equal(fallbackHits.length, fallbackBefore, "direct fallback не вызывался при маршруте main");
+
+      // Переключаем egress.json обратно с "main" на "direct"
+      writeFileSync(
+        egressPath,
+        JSON.stringify(
+          {
+            version: 1,
+            compatiblePluginDefault: "main",
+            pools: { main: [proxyHref] },
+            routes: { google: "direct" },
+          },
+          null,
+          2,
+        ),
+        "utf8",
+      );
+
+      for (const h of handlers.before_provider_request ?? []) {
+        await h({ payload: {} }, makeCtx(notified));
+      }
+      const routeDirect2 = hub.listRoutes().find((r) => r.id === "pi-google-ai-plus");
+      assert.ok(routeDirect2, "маршрут pi-google-ai-plus зарегистрирован после main -> direct");
+      assert.equal(routeDirect2.meta?.source, "egress.json (direct)");
+      assert.equal(routeDirect2.meta?.poolCount, 0);
+
+      const resDirect2 = await undici.fetch(`${GOOGLE_ORIGIN}/v1beta/models`);
+      assert.equal(resDirect2.status, 200, "после main -> direct нет ENOPROXY и запрос идёт в fallback");
+      assert.equal(fallbackHits.length, fallbackBefore + 1, "direct fallback сработал после main -> direct");
+      assert.equal(connectHits.length, 1, "прокси больше не вызывается");
+
+      // status после main -> direct не падает и показывает direct exit
+      notified.length = 0;
+      await commands["google-ai-plus"].handler("status", makeCtx(notified) as never);
+      assert.ok(notified.some((n) => n.msg.includes("direct exit")), `status после main -> direct: ${JSON.stringify(notified)}`);
+    } finally {
+      await new Promise<void>((resolve) => {
+        connectSrv.closeAllConnections?.();
+        connectSrv.close(() => resolve());
+      });
+    }
 
     console.log("egress-fallback: все проверки прошли");
   } finally {

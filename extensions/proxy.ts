@@ -129,11 +129,12 @@ export function isProxyConnectError(err: unknown): boolean {
   return isConnectClassError(err);
 }
 
-/** Понятная ошибка при недоступном прокси. */
+/** Понятная ошибка при недоступном прокси (креденшелы маскируются). */
 export function describeProxyFailure(proxyUrl: string, cause: unknown): string {
   const code = (cause as NodeJS.ErrnoException | undefined)?.code;
-  const detail = code ?? (cause instanceof Error ? cause.message : String(cause));
-  return t("proxyUnreachable", { url: proxyUrl, detail });
+  const rawDetail = code ?? (cause instanceof Error ? cause.message : String(cause));
+  const detail = redactProxyCredentials(rawDetail);
+  return t("proxyUnreachable", { url: maskProxy(proxyUrl), detail });
 }
 
 /**
@@ -142,8 +143,9 @@ export function describeProxyFailure(proxyUrl: string, cause: unknown): string {
  */
 export function describeEndpointFailure(display: string, cause: unknown): string {
   const code = (cause as NodeJS.ErrnoException | undefined)?.code;
-  const detail = code ?? (cause instanceof Error ? cause.message : String(cause));
-  return t("proxyEndpointUnreachable", { url: display, detail });
+  const rawDetail = code ?? (cause instanceof Error ? cause.message : String(cause));
+  const detail = redactProxyCredentials(rawDetail);
+  return t("proxyEndpointUnreachable", { url: maskProxy(display), detail });
 }
 
 export interface DispatchTarget {
@@ -1072,10 +1074,17 @@ export interface InstallResult {
   googleDirect?: DispatchTarget;
 }
 
+export type HubRegistrationMode = "ring" | "legacy" | "direct";
+
 let lastGoogleDirect: DispatchTarget | undefined;
 let lastRing: ProxyRingHandle | undefined;
 let lastRingRotator: ProxyRotator | undefined;
 let lastRegisteredHub: DispatcherHub | undefined;
+let lastRegisteredRouteId: string | undefined;
+let lastRegisteredMode: HubRegistrationMode | undefined;
+let lastRegisteredLegacyUrl: string | undefined;
+let lastRegisteredRotation: boolean | undefined;
+let lastRegisteredMetaSource: string | undefined;
 
 export function getGoogleDirectDispatcher(): DispatchTarget | undefined {
   if (lastRing && lastRingRotator) {
@@ -1111,11 +1120,29 @@ export function ensureDispatcherInstalled(deps: DispatcherDeps, options: Install
     if (!hasPool && !options.proxyUrl && !options.rotation && !options.direct) {
       return { installed: false, already: false };
     }
+    const routeId = options.hubRouteId ?? "pi-google-ai-plus";
+    const mode: HubRegistrationMode = hasPool ? "ring" : options.proxyUrl ? "legacy" : "direct";
+    const legacyUrl = mode === "legacy" ? options.proxyUrl!.toString() : undefined;
+    const hasRotation = Boolean(options.rotation);
+    const metaSource = typeof options.hubMeta?.source === "string" ? options.hubMeta.source : undefined;
+    const routeRegistered = hub.listRoutes().some((r) => r.id === routeId);
     const isHubGlobal =
       Boolean(current && typeof current === "object" && (current as Record<symbol, unknown>)[HUB_DISPATCHER_MARK] === true);
-    if (lastRegisteredHub === hub && isHubGlobal) {
+    if (
+      lastRegisteredHub === hub &&
+      isHubGlobal &&
+      routeRegistered &&
+      lastRegisteredRouteId === routeId &&
+      lastRegisteredMode === mode &&
+      lastRegisteredLegacyUrl === legacyUrl &&
+      lastRegisteredRotation === hasRotation &&
+      lastRegisteredMetaSource === metaSource
+    ) {
       return { installed: false, already: true, dispatcher: current, googleDirect: lastGoogleDirect };
     }
+
+    const prevRing = lastRing;
+    const prevGoogleDirect = lastGoogleDirect;
 
     const fallbackDelegate: DispatchTarget = {
       dispatch(opts: unknown, handler: unknown): boolean {
@@ -1127,6 +1154,7 @@ export function ensureDispatcherInstalled(deps: DispatcherDeps, options: Install
 
     let rawGoogleTarget: DispatchTarget;
     let legacyBase: DispatchTarget | undefined;
+    const maskedLegacyUrl = !hasPool && options.proxyUrl ? maskProxy(options.proxyUrl) : undefined;
     if (hasPool) {
       const pool = options.proxyPool as ProxyPoolInstallConfig;
       const ring = withProxyRing(fallbackDelegate, {
@@ -1140,7 +1168,7 @@ export function ensureDispatcherInstalled(deps: DispatcherDeps, options: Install
       rawGoogleTarget = ring;
     } else if (options.proxyUrl) {
       legacyBase = deps.createProxyAgent(options.proxyUrl);
-      rawGoogleTarget = stackInner(legacyBase, options.proxyUrl.toString());
+      rawGoogleTarget = stackInner(legacyBase, maskedLegacyUrl!);
       lastRing = undefined;
       lastRingRotator = undefined;
       lastGoogleDirect = legacyBase;
@@ -1156,14 +1184,14 @@ export function ensureDispatcherInstalled(deps: DispatcherDeps, options: Install
 
     const observedTarget = wrapObservedGoogleTarget(
       rawGoogleTarget,
-      hasPool ? undefined : options.proxyUrl?.toString(),
+      maskedLegacyUrl,
       options.onObserved,
       options.onDiagnostic,
       options.onProxyError,
     );
 
     hub.register({
-      id: options.hubRouteId ?? "pi-google-ai-plus",
+      id: routeId,
       origin: GOOGLE_ORIGIN,
       priority: options.hubPriority ?? HUB_PRIORITIES.SPECIALIZED_PROVIDER,
       target: observedTarget,
@@ -1175,6 +1203,21 @@ export function ensureDispatcherInstalled(deps: DispatcherDeps, options: Install
       Dispatcher: deps.Dispatcher,
     });
     lastRegisteredHub = hub;
+    lastRegisteredRouteId = routeId;
+    lastRegisteredMode = mode;
+    lastRegisteredLegacyUrl = legacyUrl;
+    lastRegisteredRotation = hasRotation;
+    lastRegisteredMetaSource = metaSource;
+
+    if (prevRing && prevRing !== lastRing) {
+      void Promise.resolve(prevRing.close()).catch(() => {});
+    }
+    if (prevGoogleDirect && prevGoogleDirect !== lastGoogleDirect) {
+      const closeFn = (prevGoogleDirect as { close?: () => unknown }).close;
+      if (typeof closeFn === "function") {
+        void Promise.resolve(closeFn.call(prevGoogleDirect)).catch(() => {});
+      }
+    }
     return {
       installed: true,
       already: false,
@@ -1190,6 +1233,7 @@ export function ensureDispatcherInstalled(deps: DispatcherDeps, options: Install
 
   let googleTarget: DispatchTarget;
   let legacyBase: DispatchTarget | undefined;
+  const maskedLegacyUrl = !hasPool && options.proxyUrl ? maskProxy(options.proxyUrl) : undefined;
   if (hasPool) {
     const pool = options.proxyPool as ProxyPoolInstallConfig;
     const ring = withProxyRing(current as DispatchTarget, {
@@ -1203,7 +1247,7 @@ export function ensureDispatcherInstalled(deps: DispatcherDeps, options: Install
     googleTarget = ring;
   } else {
     legacyBase = options.proxyUrl ? deps.createProxyAgent(options.proxyUrl) : (current as DispatchTarget);
-    googleTarget = stackInner(legacyBase, options.proxyUrl ? options.proxyUrl.toString() : "direct");
+    googleTarget = stackInner(legacyBase, maskedLegacyUrl ?? "direct");
     lastRing = undefined;
     lastRingRotator = undefined;
     lastGoogleDirect = legacyBase;
@@ -1212,7 +1256,7 @@ export function ensureDispatcherInstalled(deps: DispatcherDeps, options: Install
   const duck = createSelectiveDispatcher({
     google: googleTarget,
     fallback: current as DispatchTarget,
-    proxyUrl: hasPool ? undefined : options.proxyUrl?.toString(),
+    proxyUrl: maskedLegacyUrl,
     onObserved: options.onObserved,
     onDiagnostic: options.onDiagnostic,
     onProxyError: options.onProxyError,

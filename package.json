@@ -51,7 +51,7 @@
     ]
   },
   "dependencies": {
-    "@rarogcmex/pi-egress-core": "github:RarogCmex/pi-egress-core#v0.1.0"
+    "@rarogcmex/pi-egress-core": "github:RarogCmex/pi-egress-core#v0.1.1"
   },
   "peerDependencies": {
     "@earendil-works/pi-coding-agent": "*"

@@ -10,9 +10,11 @@ import {
   extractDiagnostics,
   formatDiagnostic,
   describeProxyFailure,
+  describeEndpointFailure,
   createSelectiveDispatcher,
   isOurDispatcher,
   ensureDispatcherInstalled,
+  getGoogleDirectDispatcher,
   bufferRequestBody,
   resolveRetryDelayMs,
   makeNvidiaRetryFunction,
@@ -21,6 +23,8 @@ import {
   RETRYABLE_STATUSES,
 } from "../extensions/proxy.ts";
 import { KeyRotator } from "../extensions/keys.ts";
+import { ProxyRotator } from "../extensions/proxy-pool.ts";
+import { getOrCreateDispatcherHub, resetHubForTests, type DispatcherLike } from "@rarogcmex/pi-egress-core";
 
 // 1. parseProxyUrl
 {
@@ -627,6 +631,184 @@ function makeTarget(name: string) {
   assert.equal(isProxyConnectError(Object.assign(new Error("fetch failed"), { cause: mk("ECONNREFUSED") })), true, "вложенная причина");
   assert.equal(isProxyConnectError(new Error("обычная ошибка")), false);
   assert.equal(isProxyConnectError(undefined), false);
+}
+
+// 21. Маскирование креденшелов в describeProxyFailure / describeEndpointFailure / ensureDispatcherInstalled
+{
+  const secretProxy = "http://alice:supersecret@127.0.0.1:8080/";
+  const errWithCode = Object.assign(new Error(`connect ECONNREFUSED ${secretProxy}`), { code: "ECONNREFUSED" });
+  const msg1 = describeProxyFailure(secretProxy, errWithCode);
+  assert.ok(msg1.includes("127.0.0.1:8080"), msg1);
+  assert.ok(!msg1.includes("alice"), `alice leaked in describeProxyFailure: ${msg1}`);
+  assert.ok(!msg1.includes("supersecret"), `supersecret leaked in describeProxyFailure: ${msg1}`);
+
+  const errWithMessageUrl = new Error(`tunnel failed via ${secretProxy}`);
+  const msg2 = describeProxyFailure(secretProxy, errWithMessageUrl);
+  assert.ok(msg2.includes("127.0.0.1:8080"), msg2);
+  assert.ok(!msg2.includes("alice"), `alice leaked in error detail: ${msg2}`);
+  assert.ok(!msg2.includes("supersecret"), `supersecret leaked in error detail: ${msg2}`);
+
+  const msg3 = describeEndpointFailure(secretProxy, errWithMessageUrl);
+  assert.ok(!msg3.includes("alice") && !msg3.includes("supersecret"), msg3);
+
+  // Селективный диспетчер тоже не проносит user:pass наружу при ECONNREFUSED
+  const proxyErrors: string[] = [];
+  const legacyDispatcher = createSelectiveDispatcher({
+    google: makeTarget("proxy"),
+    fallback: makeTarget("prev"),
+    proxyUrl: secretProxy,
+    onProxyError: (m) => proxyErrors.push(m),
+  });
+  const errors: Error[] = [];
+  legacyDispatcher.dispatch(
+    { origin: GOOGLE_ORIGIN },
+    { onResponseError(_c: unknown, e: Error) { errors.push(e); } },
+  );
+  // simulate call on mutated handler
+  const prevGlobal = makeTarget("prev-global");
+  let current: unknown = prevGlobal;
+  const legacyInstall = ensureDispatcherInstalled(
+    {
+      getGlobalDispatcher: () => current,
+      setGlobalDispatcher: (d) => { current = d; },
+      createProxyAgent: () => ({
+        dispatch(_o: unknown, h: Record<string, (...a: unknown[]) => void>) {
+          h.onResponseError?.(null, errWithCode);
+          return true;
+        },
+      }),
+    },
+    {
+      proxyUrl: new URL(secretProxy),
+      onProxyError: (m) => proxyErrors.push(m),
+    },
+  );
+  assert.equal(legacyInstall.installed, true);
+  (current as { dispatch(o: unknown, h: unknown): boolean }).dispatch(
+    { origin: GOOGLE_ORIGIN },
+    { onResponseError(_c: unknown, e: Error) { errors.push(e); } },
+  );
+  assert.equal(errors.length, 1);
+  assert.ok(errors[0].message.includes("127.0.0.1:8080"), errors[0].message);
+  assert.ok(!errors[0].message.includes("alice") && !errors[0].message.includes("supersecret"), errors[0].message);
+  assert.ok(proxyErrors.every((m) => !m.includes("alice") && !m.includes("supersecret")), JSON.stringify(proxyErrors));
+}
+
+// 22. DispatcherHub: переключение режимов ("direct" <-> "ring" <-> "legacy") при горячей перезагрузке
+{
+  const fallbackHits: string[] = [];
+  const ringHits: string[] = [];
+  const legacyHits: string[] = [];
+  const fakeFallback: DispatcherLike = {
+    dispatch(opts, handler) {
+      fallbackHits.push(String((opts as { origin?: unknown }).origin ?? ""));
+      const h = handler as Record<string, (...a: unknown[]) => void>;
+      h.onResponseStart?.(null, 200, {}, "OK");
+      h.onResponseEnd?.({});
+      return true;
+    },
+    close: async () => {},
+    destroy: async () => {},
+  };
+  let current: unknown = fakeFallback;
+  const fakeUndici = {
+    getGlobalDispatcher: () => current as DispatcherLike,
+    setGlobalDispatcher: (d: DispatcherLike) => { current = d; },
+  };
+  resetHubForTests({ undici: fakeUndici, fallback: fakeFallback });
+  const hub = getOrCreateDispatcherHub();
+
+  const deps = {
+    getGlobalDispatcher: () => current,
+    setGlobalDispatcher: (d: unknown) => { current = d; },
+    createProxyAgent: (url: URL) => ({
+      dispatch(opts: unknown, handler: unknown) {
+        const record = (opts as { origin?: unknown });
+        if (url.port === "8111") ringHits.push(String(record.origin ?? ""));
+        else legacyHits.push(`${url.port}:${String(record.origin ?? "")}`);
+        const h = handler as Record<string, (...a: unknown[]) => void>;
+        h.onResponseStart?.(null, 200, {}, "OK");
+        h.onResponseEnd?.({});
+        return true;
+      },
+    }),
+  };
+
+  // 22a. Старт в direct
+  const rDirect1 = ensureDispatcherInstalled(deps, {
+    hub,
+    direct: true,
+    hubMeta: { source: "egress.json (direct)" },
+  });
+  assert.equal(rDirect1.installed, true);
+  (current as DispatcherLike).dispatch({ origin: GOOGLE_ORIGIN, method: "GET", path: "/v1beta/models" }, {});
+  assert.equal(fallbackHits.length, 1);
+
+  // Повтор с тем же режимом — идемпотентно
+  const rDirectSame = ensureDispatcherInstalled(deps, {
+    hub,
+    direct: true,
+    hubMeta: { source: "egress.json (direct)" },
+  });
+  assert.equal(rDirectSame.installed, false);
+  assert.equal(rDirectSame.already, true);
+
+  // 22b. Переключение direct -> ring
+  const rotator = new ProxyRotator({ random: () => 0 });
+  rotator.setPool(["http://127.0.0.1:8111/"]);
+  const rRing = ensureDispatcherInstalled(deps, {
+    hub,
+    proxyPool: {
+      rotator,
+      getPoolHrefs: () => ["http://127.0.0.1:8111/"],
+    },
+    hubMeta: { source: "egress.json (main)" },
+  });
+  assert.equal(rRing.installed, true, "direct -> ring должен перерегистрировать маршрут на хабе");
+  assert.equal(rRing.already, false);
+  assert.ok(getGoogleDirectDispatcher(), "в ring-режиме pin-агент доступен");
+  (current as DispatcherLike).dispatch({ origin: GOOGLE_ORIGIN, method: "GET", path: "/v1beta/models" }, {});
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(ringHits.length, 1, "после переключения в ring трафик идёт через прокси");
+  assert.equal(fallbackHits.length, 1, "direct fallback не вызывался");
+
+  // 22c. Переключение ring -> direct (без stale ring / ENOPROXY)
+  const rDirect2 = ensureDispatcherInstalled(deps, {
+    hub,
+    direct: true,
+    hubMeta: { source: "egress.json (direct)" },
+  });
+  assert.equal(rDirect2.installed, true, "ring -> direct должен перерегистрировать маршрут на хабе");
+  assert.equal(getGoogleDirectDispatcher(), undefined, "после ухода из ring pin-агент сброшен");
+  const directErrors: unknown[] = [];
+  (current as DispatcherLike).dispatch(
+    { origin: GOOGLE_ORIGIN, method: "GET", path: "/v1beta/models" },
+    { onResponseError(_c: unknown, e: unknown) { directErrors.push(e); } },
+  );
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(directErrors.length, 0, "ошибок (ENOPROXY) нет");
+  assert.equal(fallbackHits.length, 2, "после переключения в direct трафик пошёл в fallback");
+
+  // 22d. Переключение direct -> legacy -> другой legacy URL
+  const rLegacy1 = ensureDispatcherInstalled(deps, {
+    hub,
+    proxyUrl: new URL("http://alice:supersecret@127.0.0.1:8080/"),
+    hubMeta: { source: "GOOGLE_PROXY" },
+  });
+  assert.equal(rLegacy1.installed, true);
+  (current as DispatcherLike).dispatch({ origin: GOOGLE_ORIGIN, method: "GET", path: "/v1beta/models" }, {});
+  assert.deepEqual(legacyHits, [`8080:${GOOGLE_ORIGIN}`]);
+
+  const rLegacy2 = ensureDispatcherInstalled(deps, {
+    hub,
+    proxyUrl: new URL("http://127.0.0.1:8082/"),
+    hubMeta: { source: "GOOGLE_PROXY" },
+  });
+  assert.equal(rLegacy2.installed, true, "смена legacy URL перерегистрирует агент");
+  (current as DispatcherLike).dispatch({ origin: GOOGLE_ORIGIN, method: "GET", path: "/v1beta/models" }, {});
+  assert.deepEqual(legacyHits, [`8080:${GOOGLE_ORIGIN}`, `8082:${GOOGLE_ORIGIN}`]);
+
+  resetHubForTests({ undici: fakeUndici });
 }
 
 console.log("proxy: все проверки прошли");

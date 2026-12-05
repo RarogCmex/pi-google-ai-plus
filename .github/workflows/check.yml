@@ -7,20 +7,19 @@ on:
 jobs:
   check:
     runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        node-version: ["22", "26"]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: "22.19"
-      # Ставим runtime- и dev-зависимости (`@rarogcmex/pi-egress-core`, `undici`),
-      # а затем ставим pi локально ради типов и общей копии `undici`.
+          node-version: ${{ matrix.node-version }}
       - name: install dependencies
         run: npm install --no-audit --no-fund
-      - name: install pi for types
-        run: npm install --no-save --no-audit --no-fund @earendil-works/pi-coding-agent
-      # link-pi.mjs только для локальной машины: в CI пакет уже лежит в
-      # node_modules, а undici приходит хоистед вместе с ним.
-      - name: typecheck
-        run: npx --yes -p typescript@5 tsc -p tsconfig.typecheck.json
-      - name: tests
-        run: node scripts/run-tests.mjs
+      - name: install pi and typescript
+        run: npm install -g --no-audit --no-fund @earendil-works/pi-coding-agent typescript@5
+      - name: link pi packages
+        run: node scripts/link-pi.mjs
+      - name: check
+        run: npm run check

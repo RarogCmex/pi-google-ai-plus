@@ -1,27 +1,25 @@
 /**
- * pi-google-ai-plus — улучшение встроенного провайдера `nvidia` на месте.
+ * pi-google-ai-plus — улучшение встроенного провайдера `google` на месте.
  *
  * Архитектура: хук-онли, без `registerProvider`. Авторизация, стриминг,
  * ретраи и атрибут-хедеры встроенного провайдера остаются нетронутыми;
  * расширение добавляет только то, чего встроенный не умеет.
  *
- *  1) оверрайды метаданных в формате pi (`reasoning` + `thinkingLevelMap`)
- *     проявляют уровни мышления в UI — данные в `overrides/models.json`,
- *     применяются командой `/google-ai-plus apply` и автоматически на старте сессии;
- *  2) `before_provider_request` инжектит thinking-параметры по семействам,
- *     уровень берётся из `ctx.thinkingLevel` (`transform.ts`);
- *  3) предупреждения о мёртвых моделях — статическое при выборе
+ *  1) оверрайды метаданных в формате pi (ранняя авто-компакция через
+ *     `contextWindow`) применяются командой `/google-ai-plus apply` и
+ *     автоматически на старте сессии;
+ *  2) предупреждения о мёртвых моделях — статическое при выборе
  *     (`model_select`) и динамическое по коду ответа в наблюдателе диспетчера:
  *     `after_provider_response` на ошибках не стреляет, поэтому 404/410/429/5xx
  *     ловит транспортный слой;
- *  4) идемпотентное применение оверрайдов в `~/.pi/agent/models.json`, владение
+ *  3) идемпотентное применение оверрайдов в `~/.pi/agent/models.json`, владение
  *     только своими `id`; леджер — `~/.pi/agent/google-ai-plus-models.json`;
- *  5) все обработчики гейтятся по `provider === "google"`.
+ *  4) все обработчики гейтятся по `provider === "google"`.
  *
  * Сосуществование с другими расширениями: провайдеры чужих расширений имеют
  * собственные `id` (`merge`, `tokenrouter`, …), поэтому гейты по провайдеру
  * исключают пересечение; статус-ключ `google-ai-plus` не пересекается с чужими;
- * `models.json` трогается только в провайдере `nvidia` и только по своему леджеру.
+ * `models.json` трогается только в провайдере `google` и только по своему леджеру.
  *
  * Отладка: `PI_GOOGLE_AI_PLUS_DEBUG=1` пишет финальные пейлоады в
  * `<agentDir>/google-ai-plus-debug.log` (каталог конфига пи: `~/.pi/agent` по
@@ -29,7 +27,7 @@
  *
  * Прокси: `GOOGLE_PROXIES[_FILE]` (легаси — одиночный `GOOGLE_PROXY`,
  * например `http://127.0.0.1:8870`) маршрутизирует только запросы к
- * `https://integrate.api.nvidia.com` через выборочный глобальный диспетчер
+ * `https://generativelanguage.googleapis.com` через `DispatcherHub`
  * (вариант A из `research/04-proxy-mechanics.md`); остальной трафик не
  * трогается. Обёртка наблюдает ответы и показывает диагностику 429/5xx
  * (retry-after, request ID) прямо во время ретрай-пауз pi.
@@ -40,8 +38,8 @@
  * `GOOGLE_KEY_ROTATION=0` и `/google-ai-plus keys off|on`. При выключенном прозрачном
  * повторе (`GOOGLE_TRANSPORT_RETRY=0`) ротация вырождается в переключение на первый же 429.
  *
- * Наблюдаемость: прокси-интро и префлайт — только при выбранной модели `nvidia`
- * (на старте сессии или при выборе); на не-`nvidia` сессиях расширение себя не проявляет.
+ * Наблюдаемость: прокси-интро и префлайт — только при выбранной модели `google`
+ * (на старте сессии или при выборе); на не-`google` сессиях расширение себя не проявляет.
  */
 import { appendFileSync, chmodSync, copyFileSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
@@ -206,7 +204,7 @@ const notifiedDeadResponses = new Set<string>();
 // Диагностика 429/5xx после повторов: не чаще раза в минуту на модель+статус,
 // чтобы ретрай-цикл пи не заваливал пользователя одинаковыми предупреждениями.
 const lastDiagnosticNotify = new Map<string, number>();
-// Обрыв потока без finish_reason (NIM обрывает SSE на длинном thinking-выводе):
+// Обрыв потока без finish_reason (сервер обрывает SSE на длинном thinking-выводе):
 // тот же дроссель — раз в минуту на модель. pi ретраит «ended without …» сам,
 // поэтому уведомление приходит только когда повторы исчерпаны; веер дочерних
 // процессов pi не должен дублировать его.
@@ -256,7 +254,7 @@ function parseRetryAttempts(raw: string | undefined, fallback: number): number {
   return Math.max(1, Math.min(12, n));
 }
 
-// ── Ротация ключей NIM (тикет 15) ──────────────────────────────────────────────
+// ── Ротация ключей Google (тикет 15) ───────────────────────────────────────────
 // Пул читается из файла/окружения (расширение его никогда не пишет); ключ пи всегда первый в кольце — его подставляет сам пи в `Authorization`.
 // `defaultPath` резолвится один раз на импорте расширения: пи стартует с уже
 // заданным окружением, а вот сообщения пользователю обязаны показывать путь
@@ -315,7 +313,7 @@ function googleModelIds(registry: { getModelsOfType?: (type: "chat", provider?: 
 }
 
 
-// Представление ротации — один раз и только при выбранной модели nvidia:
+// Представление ротации — один раз и только при выбранной модели google:
 // на старте сессии (если она уже стоит) или при выборе модели.
 let rotationIntroNotified = false;
 function notifyRotationIntro(ui: { notify: Notifier }): void {
@@ -329,9 +327,9 @@ function notifyRotationIntro(ui: { notify: Notifier }): void {
   );
 }
 
-// ── Пул прокси NIM (spec proxy-pool) ─────────────────────────────
+// ── Пул прокси Google (spec proxy-pool) ──────────────────────────
 // Та же форма, что у пула ключей: один победивший источник (инлайн / файл /
-// легаси-одиночка), горячая перезагрузка, расширение файл не пишет.
+// легаси-одиночка / egress.json), горячая перезагрузка, расширение файл не пишет.
 const proxyPool = new ProxyPool({
   agentDir: dirname(agentFile(DEFAULT_PROXIES_FILE_NAME)),
   defaultPath: agentFile(DEFAULT_PROXIES_FILE_NAME),
@@ -345,19 +343,30 @@ const proxyRotator = new ProxyRotator();
 function proxySharedStateEnabled(): boolean {
   return !/^(0|false|no|off)$/i.test(process.env.GOOGLE_SHARED_PROXY?.trim() ?? "");
 }
-{
+let attachedSharedStateKey: string | undefined;
+function syncProxySharedState(): void {
   const winning = proxyPool.winningSource();
   const isDirectEgress = winning?.kind === "egress" && winning.direct === true;
   if (winning && winning.kind !== "legacy" && !isDirectEgress && proxySharedStateEnabled()) {
     const sharedTarget = proxyPool.sharedStateTarget();
     if (sharedTarget) {
-      proxyRotator.attachSharedState(sharedTarget.path, {
-        mode: sharedTarget.mode,
-        origin: sharedTarget.origin,
-      });
+      const nextKey = `${sharedTarget.mode}:${sharedTarget.origin ?? ""}:${sharedTarget.path}`;
+      if (attachedSharedStateKey !== nextKey) {
+        proxyRotator.attachSharedState(sharedTarget.path, {
+          mode: sharedTarget.mode,
+          origin: sharedTarget.origin,
+        });
+        attachedSharedStateKey = nextKey;
+      }
+      return;
     }
   }
+  if (attachedSharedStateKey !== undefined) {
+    proxyRotator.detachSharedState();
+    attachedSharedStateKey = undefined;
+  }
 }
+syncProxySharedState();
 const proxyRotationState = {
   enabled: (() => {
     const raw = process.env.GOOGLE_PROXY_ROTATION?.trim().toLowerCase();
@@ -388,7 +397,7 @@ function pinnedProxyDisplay(): string {
   return pin ? maskProxy(pin) : t("proxyNonePinned");
 }
 
-// Представление кольца прокси — один раз и только при выбранной модели nvidia
+// Представление кольца прокси — один раз и только при выбранной модели google
 // (тикет 16: на Claude/OpenAI-сессиях расширение молчит).
 let proxyPoolIntroNotified = false;
 function notifyProxyPoolIntro(ui: { notify: Notifier }): void {
@@ -416,14 +425,14 @@ function notifyProxyPoolIntro(ui: { notify: Notifier }): void {
   void preflightProxy();
 }
 
-// Прокси-интро (тикет 16) — один раз и только при выбранной модели nvidia:
-// на старте сессии (если она уже стоит) или при выборе модели. На не-`nvidia`
+// Прокси-интро (тикет 16) — один раз и только при выбранной модели google:
+// на старте сессии (если она уже стоит) или при выборе модели. На не-`google`
 // сессиях расширение не должно проявляться (критерий приёмки №5).
 let proxyIntroNotified = false;
 function notifyProxyIntro(ui: { notify: Notifier }): void {
   // Тикет 18: ошибка разбора GOOGLE_PROXY тоже проявляется здесь —
   // при ней configured сброшен, и гейт вида `configured && url` её молча
-  // проглатывал. Показываем один раз и только при выбранной nvidia-модели.
+  // проглатывал. Показываем один раз и только при выбранной google-модели.
   if (proxyIntroNotified) return;
   if (!proxyState.installError && !(proxyState.configured && proxyState.url)) return;
   proxyIntroNotified = true;
@@ -431,7 +440,7 @@ function notifyProxyIntro(ui: { notify: Notifier }): void {
     ui.notify(t("proxyNotEnabled", { error: proxyState.installError }), "error");
     return;
   }
-  ui.notify(t("proxyIntro", { url: proxyState.url!.toString().replace(/\/$/, "") }), "info");
+  ui.notify(t("proxyIntro", { url: maskProxy(proxyState.url!) }), "info");
   void preflightProxy();
 }
 
@@ -468,7 +477,7 @@ async function probeKeyOnce(undici: any, dispatcher: unknown, modelId: string, k
     if (outcome === "unknown") debug("keys-check", `ключ ${maskKey(key)} — статус ${res.statusCode}`, {});
     return { outcome, status: res.statusCode };
   } catch (e) {
-    const error = String(e).slice(0, 120);
+    const error = redactProxyCredentials(String(e)).slice(0, 120);
     debug("keys-check", `ключ ${maskKey(key)} — ${error}`, {});
     return { outcome: "unknown", error };
   }
@@ -522,7 +531,7 @@ async function probeKeyAuthOnce(undici: any, dispatcher: unknown, key: string): 
     if (outcome === "unknown") debug("keys-auth", `ключ ${maskKey(key)} — статус ${res.statusCode}`, {});
     return { outcome, status: res.statusCode };
   } catch (e) {
-    const error = String(e).slice(0, 120);
+    const error = redactProxyCredentials(String(e)).slice(0, 120);
     debug("keys-auth", `ключ ${maskKey(key)} — ${error}`, {});
     return { outcome: "unknown", error };
   }
@@ -596,11 +605,12 @@ function buildHubMeta(): Record<string, unknown> {
   const pool = ringMode ? proxyPool.refresh() : [];
   if (ringMode) proxyRotator.setPool(pool);
   const pin = ringMode ? proxyRotator.effectivePin() : undefined;
+  const legacyUrl = proxyState.configured && proxyState.url ? maskProxy(proxyState.url) : undefined;
   const source = ringMode
     ? proxyPool.describe()
     : egressDirect
       ? proxyPool.describe()
-      : proxyState.configured
+      : legacyUrl
         ? "GOOGLE_PROXY"
         : keyPool.hasSource()
           ? keyPool.describe()
@@ -609,25 +619,35 @@ function buildHubMeta(): Record<string, unknown> {
     owner: "pi-google-ai-plus",
     provider: PROVIDER,
     source,
-    sourceKind: winning?.kind ?? (proxyState.configured ? "legacy" : "none"),
-    pin: pin ? maskProxy(pin) : proxyState.configured && proxyState.url ? maskProxy(proxyState.url) : undefined,
-    poolCount: ringMode ? pool.length : proxyState.configured ? 1 : 0,
+    sourceKind: winning?.kind ?? (legacyUrl ? "legacy" : "none"),
+    pin: pin ? maskProxy(pin) : legacyUrl,
+    poolCount: ringMode ? pool.length : legacyUrl ? 1 : 0,
     rotation: proxyRotationState.enabled,
     getStatus: () => {
       const now = Date.now();
-      const exits = ringMode ? proxyRotator.statusFor(now) : [];
-      const currentPin = ringMode
+      const currentRingMode = proxyPoolActive();
+      const currentEgressDirect = isEgressDirect();
+      const currentLegacyUrl = proxyState.configured && proxyState.url ? maskProxy(proxyState.url) : undefined;
+      const exits = currentRingMode ? proxyRotator.statusFor(now) : [];
+      const currentPin = currentRingMode
         ? proxyRotator.effectivePin()
-        : proxyState.configured && proxyState.url
-          ? proxyState.url.toString()
-          : undefined;
+        : currentLegacyUrl;
+      const currentSource = currentRingMode
+        ? proxyPool.describe()
+        : currentEgressDirect
+          ? proxyPool.describe()
+          : currentLegacyUrl
+            ? "GOOGLE_PROXY"
+            : keyPool.hasSource()
+              ? keyPool.describe()
+              : "none";
       return {
         owner: "pi-google-ai-plus",
         provider: PROVIDER,
-        source,
+        source: currentSource,
         pin: currentPin ? maskProxy(currentPin) : undefined,
         rotation: proxyRotationState.enabled,
-        poolCount: exits.length || (proxyState.configured ? 1 : 0),
+        poolCount: exits.length || (currentLegacyUrl ? 1 : 0),
         exits,
       };
     },
@@ -644,6 +664,15 @@ function ensureTransportInstalled(): void {
   const egressDirect = isEgressDirect();
   // Пул ключей (тикет 15): обёртка ставится и без прокси, если пул задан.
   const poolPresent = keyPool.hasSource();
+  // Синхронизируем shared-state и пул при горячей перезагрузке egress.json.
+  syncProxySharedState();
+  if (ringMode) {
+    proxyState.configured = true;
+    proxyRotator.setPool(proxyPool.refresh());
+  } else if (egressDirect) {
+    proxyState.configured = false;
+    proxyRotator.setPool([]);
+  }
   if (!ringMode && !proxyReady && !poolPresent && !egressDirect) return; // без конфигурации поведение не меняется
   const { undici, error } = resolvePiUndici();
   if (!undici) {
@@ -943,7 +972,7 @@ async function preflightProxy(): Promise<void> {
   } catch (e) {
     const cause = (e as { cause?: unknown } | null)?.cause ?? e;
     if (isProxyConnectError(e) || isProxyConnectError(cause)) {
-      proxyState.preflightError = describeProxyFailure(proxyState.url.toString(), cause);
+      proxyState.preflightError = describeProxyFailure(maskProxy(proxyState.url), cause);
       proxyState.notify?.(proxyState.preflightError, "error");
     }
   }
@@ -992,7 +1021,7 @@ function initProxyFromEnv(): void {
   }
   ensureTransportInstalled(); // ставится и без прокси, если задан пул ключей (тикет 15)
   // Ошибка разбора/установки показывается в notifyProxyIntro при выборе
-  // nvidia-модели (тикеты 16/18): здесь, на загрузке, UI-нотификатора ещё нет.
+  // google-модели (тикеты 16/18): здесь, на загрузке, UI-нотификатора ещё нет.
 }
 
 /**
@@ -1008,8 +1037,8 @@ function statusLine(ctx: ExtensionContext): string | undefined {
   const keys = keyPool.hasSource() ? `${keyPool.refresh().length}` : t("statusKeysPiOnly");
   const exit = proxyPoolActive()
     ? pinnedProxyDisplay()
-    : proxyState.configured
-      ? maskProxy(proxyState.url!)
+    : proxyState.configured && proxyState.url
+      ? maskProxy(proxyState.url)
       : t("statusExitDirect");
   return `g+ ${model.id} · ${t("statusKeysShort", { keys })} · ${exit}` +
     (contextLimit === undefined ? "" : ` · ctx ${formatTokenCount(contextLimit)}`);
@@ -1103,7 +1132,7 @@ export default function piGoogleAiPlus(pi: ExtensionAPI): void {
     }
     // Пи мог пересоздать глобальный диспетчер до загрузки расширения.
     ensureTransportInstalled();
-    // Прокси и ротация представляются только при выбранной модели nvidia (тикет 16).
+    // Прокси и ротация представляются только при выбранной модели google (тикет 16).
     if (ctx.hasUI && ctx.model?.provider === PROVIDER) {
       notifyProxyPoolIntro(ctx.ui);
       notifyProxyIntro(ctx.ui);
@@ -1147,7 +1176,7 @@ export default function piGoogleAiPlus(pi: ExtensionAPI): void {
     if (!ctx.hasUI) return;
     ctx.ui.setStatus("google-ai-plus", statusLine(ctx));
     if (event.model.provider !== PROVIDER) {
-      // При уходе на другой провайдер модельный контекст nvidia сбрасывается,
+      // При уходе на другой провайдер модельный контекст google сбрасывается,
       // чтобы фоновые запросы без модели не приписывались старой модели.
       lastGoogleModelId = undefined;
       return;
@@ -1238,7 +1267,7 @@ export default function piGoogleAiPlus(pi: ExtensionAPI): void {
   });
 
   // ── Обрыв потока без finish_reason ──────────────────────────────────────
-  // NIM обрывает SSE посреди генерации (часто на длинном thinking-выводе):
+  // Сервер обрывает SSE посреди генерации (часто на длинном thinking-выводе):
   // pi-ai бросает «Stream ended without finish_reason». Пи ретраит её сам
   // (паттерн «ended without» в его каталоге), поэтому `message_end` с такой
   // ошибкой означает: повторы исчерпаны, ответ усечён. Транспортный слой тут
@@ -1374,18 +1403,18 @@ export default function piGoogleAiPlus(pi: ExtensionAPI): void {
           (proxyPool.parseErrors().length > 0
             ? ` — ${t("proxyPanelParseErrors", { errors: proxyPool.parseErrors().join("; ") }).replace(/^; /, "")}`
             : "")
-        : proxyState.configured
+        : proxyState.configured && proxyState.url
           ? proxyState.installError
-            ? t("statusProxyInstallError", { url: proxyState.url?.toString() ?? "?", error: proxyState.installError })
+            ? t("statusProxyInstallError", { url: maskProxy(proxyState.url), error: redactProxyCredentials(proxyState.installError) })
             : proxyState.preflightError
-              ? t("statusProxyPreflightError", { url: proxyState.url?.toString() ?? "?", error: proxyState.preflightError })
+              ? t("statusProxyPreflightError", { url: maskProxy(proxyState.url), error: redactProxyCredentials(proxyState.preflightError) })
               : proxyState.installed
-                ? t("statusProxyInstalled", { url: proxyState.url?.toString() ?? "?" })
-                : t("statusProxyPlain", { url: proxyState.url?.toString() ?? "?" })
+                ? t("statusProxyInstalled", { url: maskProxy(proxyState.url) })
+                : t("statusProxyPlain", { url: maskProxy(proxyState.url) })
           : proxyState.installError
-            ? t("statusProxyInstallError", { url: "?", error: proxyState.installError })
+            ? t("statusProxyInstallError", { url: "?", error: redactProxyCredentials(proxyState.installError) })
             : t("statusProxyNotConfigured");
-      const retryState = proxyState.configured || keyPool.hasSource() || proxyPool.hasSource()
+      const retryState = (proxyState.configured && proxyState.url) || proxyPoolActive() || keyPool.hasSource()
         ? transportRetryEnabled()
           ? t("statusRetryOn", { count: TRANSPORT_RETRY.maxServerRetries })
           : t("statusRetryOff")
@@ -1412,8 +1441,8 @@ export default function piGoogleAiPlus(pi: ExtensionAPI): void {
           level: ctx.thinkingLevel ?? "?",
           exit: proxyPoolActive()
             ? pinnedProxyDisplay()
-            : proxyState.configured
-              ? maskProxy(proxyState.url!)
+            : proxyState.configured && proxyState.url
+              ? maskProxy(proxyState.url)
               : t("statusExitDirect"),
           keys: keyPool.refresh().length,
         })}`,
@@ -1421,7 +1450,7 @@ export default function piGoogleAiPlus(pi: ExtensionAPI): void {
       );
   };
 
-  // ── Пул ключей NIM (тикеты 15/23) ───────────────────────────────────────
+  // ── Пул ключей Google (тикеты 15/23) ────────────────────────────────────
   const cmdKeys = async (args: string | undefined, ctx: Parameters<Parameters<typeof pi.registerCommand>[1]["handler"]>[1]) => {
       const arg = (args ?? "").trim().toLowerCase();
       // Белый список деривится из каталога команд, а не дублируется вручную:
@@ -1483,12 +1512,12 @@ export default function piGoogleAiPlus(pi: ExtensionAPI): void {
             groups.dead.length > 0 || (groups.unknown.length > 0 && groups.ok.length === 0) ? "warning" : "info",
           );
         } catch (e) {
-          ctx.ui.notify(t("keysCheckFailed", { error: e instanceof Error ? e.message : String(e) }), "error");
+          ctx.ui.notify(t("keysCheckFailed", { error: redactProxyCredentials(e instanceof Error ? e.message : String(e)) }), "error");
         }
         return;
       }
       if (arg === "auth-check" || arg === "cleanup-dead") {
-        // Исследование 09: ключ проверяется БЕЗ генерации — авторизация в NIM
+        // Исследование 09: ключ проверяется БЕЗ генерации — авторизация в Google API
         // идёт раньше резолва chat-функции. `cleanup-dead` дополнительно вычищает
         // мёртвые из пул-файла (резерв рядом, права 0600); инлайн-источник
         // окружения не трогает — его нечем переписать.
@@ -1564,7 +1593,7 @@ export default function piGoogleAiPlus(pi: ExtensionAPI): void {
           chmodSync(file, 0o600);
           ctx.ui.notify(t("keysCleanupApplied", { removed: plan.droppedCount, kept: plan.keep.length, backup }), "info");
         } catch (e) {
-          ctx.ui.notify(t("keysCheckFailed", { error: e instanceof Error ? e.message : String(e) }), "error");
+          ctx.ui.notify(t("keysCheckFailed", { error: redactProxyCredentials(e instanceof Error ? e.message : String(e)) }), "error");
         }
         return;
       }
@@ -1618,7 +1647,7 @@ export default function piGoogleAiPlus(pi: ExtensionAPI): void {
       );
   };
 
-  // ── Пул прокси NIM (spec proxy-pool): `/google-ai-plus proxy …` ────────
+  // ── Пул прокси Google (spec proxy-pool): `/google-ai-plus proxy …` ────────
   // TUI-панель настроек (сестра `keys`): файл пула остаётся пользовательским,
   // глаголы мутируют только состояние сессии (pin, кольцо, побочный эффект check).
   const proxyPanelText = (): string => {
@@ -1893,7 +1922,7 @@ export default function piGoogleAiPlus(pi: ExtensionAPI): void {
           counts.ok === 0 ? "warning" : "info",
         );
       } catch (e) {
-        ctx.ui.notify(t("proxyCheckFailed", { error: e instanceof Error ? e.message : String(e) }), "error");
+        ctx.ui.notify(t("proxyCheckFailed", { error: redactProxyCredentials(e instanceof Error ? e.message : String(e)) }), "error");
       } finally {
         offTerminal?.();
       }
@@ -2007,7 +2036,7 @@ export default function piGoogleAiPlus(pi: ExtensionAPI): void {
         plan.keep.length === 0 ? "warning" : "info",
       );
     } catch (e) {
-      ctx.ui.notify(t("proxyCheckFailed", { error: e instanceof Error ? e.message : String(e) }), "error");
+      ctx.ui.notify(t("proxyCheckFailed", { error: redactProxyCredentials(e instanceof Error ? e.message : String(e)) }), "error");
     }
   }
 
@@ -2091,10 +2120,10 @@ export default function piGoogleAiPlus(pi: ExtensionAPI): void {
           pinHref && (isProxyConnectError(e) || isProxyConnectError(cause))
             ? ` — ${describeEndpointFailure(maskProxy(pinHref), cause)}`
             : proxyState.configured && proxyState.url && (isProxyConnectError(e) || isProxyConnectError(cause))
-              ? ` — ${describeProxyFailure(proxyState.url.toString(), cause)}`
+              ? ` — ${describeProxyFailure(maskProxy(proxyState.url), cause)}`
               : "";
         ctx.ui.notify(
-          t("discoverFailed", { hint, error: e instanceof Error ? e.message : String(e) }),
+          t("discoverFailed", { hint, error: redactProxyCredentials(e instanceof Error ? e.message : String(e)) }),
           "error",
         );
       }
