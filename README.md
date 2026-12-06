@@ -204,8 +204,9 @@ pi /login google          # или GEMINI_API_KEY=… в окружении
   карточка молча затеняет встроенную (`overrides/models.json` пуст, проверяется
   `test/overrides-schema.test.ts`).
 * **не фильтрует модели из выбора.** Недоступные на free tier перечислены в
-  `extensions/dead-models.ts` и предупреждаются при выборе; `keys check`
-  показывает то же самое по факту.
+  `extensions/dead-models.ts` — справочные данные для `discover` и скриптов;
+  предупреждений при выборе нет: на платном тарифе те же id работают
+  (проверено 2026-12-06). `keys check` показывает квоту по факту.
 * **не трогает чужие провайдеры.** Все обработчики гейтятся по `provider === "google"`.
 
 ## Диалект отказа Google (измерено)
@@ -218,7 +219,7 @@ pi /login google          # или GEMINI_API_KEY=… в окружении
 | `400 «API key not valid»` | ключ мёртв | ключ в мёртвые до конца сессии |
 | `400/403 «User location…»` | гео-блок выхода | карантин прокси, ответ пи |
 | `402 «prepayment credits are depleted»` | у проекта кончились кредиты | карантин ключа на 6 ч + смена ключа |
-| `503 «high demand»` | сервер занят | прозрачный повтор с откатом; в `keys check` — `busy`, а не «неясно» |
+| `503 «high demand»` | сервер занят | транспортный повтор (5 попыток) + повтор ротации тем же ключом (5/10/20 с); в `keys check` — `busy`, а не «неясно» |
 
 ## Доступ к моделям (пробы 2026-11-26, свободные ключи)
 
@@ -287,7 +288,7 @@ extensions/proxy-intake.ts     чистый шов приёмки выходов
 extensions/keys.ts             пул ключей, ротатор, разделяемое состояние между процессами
 extensions/key-check.ts        классификаторы проб ключа (генерация и list-метод)
 extensions/discovery.ts        разбор `GET /v1beta/models` и классификация каталога
-extensions/dead-models.ts      модели без free-tier квоты (данные с датами проб)
+extensions/dead-models.ts      модели без free-tier квоты (справочные данные с датами проб)
 extensions/store.ts, merge-models.ts   идемпотентная запись моделей в models.json
 extensions/metrics.ts          счётчики сессии (повторы, переключения, гео-блоки)
 extensions/i18n.ts             все пользовательские строки (en/ru)

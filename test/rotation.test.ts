@@ -13,6 +13,7 @@ import {
   withApiKey,
   resolveCooldownMs,
   withKeyRotation,
+  classifyRotationResponse,
   DEFAULT_ROTATION_COOLDOWN_MS,
   MAX_ROTATION_COOLDOWN_MS,
 } from "../extensions/proxy.ts";
@@ -124,6 +125,10 @@ function makeRotation(opts: {
   onExhausted?: (info: { attempts: number; status: number }) => void;
   onCooldownWait?: (ms: number) => void;
   onNoRotate?: (info: { status: number; reason: string }) => void;
+  onOverloadRetry?: (info: { status: number; delayMs: number; attempt: number; total: number }) => void;
+  overloadRetryBaseMs?: number;
+  overloadRetryMaxMs?: number;
+  maxOverloadRetries?: number;
 }) {
   const rotator = new KeyRotator();
   const target = makeTarget(opts.respond);
@@ -140,6 +145,10 @@ function makeRotation(opts: {
     onExhausted: opts.onExhausted,
     onCooldownWait: opts.onCooldownWait,
     onNoRotate: opts.onNoRotate,
+    onOverloadRetry: opts.onOverloadRetry,
+    overloadRetryBaseMs: opts.overloadRetryBaseMs,
+    overloadRetryMaxMs: opts.overloadRetryMaxMs,
+    maxOverloadRetries: opts.maxOverloadRetries,
   });
   return { rotator, target, rotation };
 }
@@ -471,7 +480,18 @@ function makeRotation(opts: {
   assert.equal(limited.target.attempts.length, 3);
 }
 
-/* ── 7. 5xx и прочие статусы — без смены ключа ──────────────────────────── */
+/* ── 7. 5xx и прочие статусы ──────────────────────────────────────────────
+ * 503 «шлюз» (без текста перегрузки) — как раньше: не ротируется.
+ * 503 «high demand» — новый диалект: повтор ТЕМ ЖЕ ключом с экспоненциальной
+ * паузой; ключ и квота не при чём, кулдауна нет. */
+
+// 7.1 Классификатор различает перегрузку и шлюзовый 503 по телу.
+{
+  const busyBody = '{"error":{"code":503,"message":"This model is currently experiencing high demand. Spikes in demand are usually temporary. Please try again later.","status":"UNAVAILABLE"}}';
+  assert.deepEqual(classifyRotationResponse(503, busyBody), { kind: "retry", reason: "overloaded" });
+  assert.deepEqual(classifyRotationResponse(503, '{"error":{"message":"Service temporarily unavailable"}}'), { kind: "retry", reason: "overloaded" });
+  assert.deepEqual(classifyRotationResponse(503, "шлюз"), { kind: "stop", reason: "other" }, "503 без текста перегрузки — не повод долбить ключ");
+}
 
 {
   const { rotator, target, rotation } = makeRotation({
@@ -481,9 +501,37 @@ function makeRotation(opts: {
   const handler = makeReceiver();
   rotation.dispatch({ origin: "https://generativelanguage.googleapis.com", path: "/v1beta/models/gemini-4-hydrogen:streamGenerateContent", headers: { authorization: "Bearer AIzaSyFAKEpi" }, body: "{}" }, handler);
   await flush();
-  assert.equal(target.attempts.length, 1, "5xx не ротируется");
+  assert.equal(target.attempts.length, 1, "503-шлюз не ротируется");
   assert.equal(handler.rec.status, 503);
   assert.equal(rotator.activeKey(), "AIzaSyFAKEpi", "ключ остаётся активным");
+
+  // 503 «high demand»: три повтора тем же ключом, паузы 1/2/4 мс (в проде — 5/10/20 с).
+  const overload: Array<{ status: number; delayMs: number; attempt: number; total: number }> = [];
+  const stopped: Array<{ status: number; reason: string }> = [];
+  const busy = makeRotation({
+    poolKeys: ["AIzaSyFAKEb"],
+    respond: () => ({
+      status: 503,
+      body: '{"error":{"code":503,"message":"This model is currently experiencing high demand.","status":"UNAVAILABLE"}}',
+    }),
+    onOverloadRetry: (info) => overload.push(info),
+    onNoRotate: (info) => stopped.push(info),
+    overloadRetryBaseMs: 1,
+    overloadRetryMaxMs: 4,
+    maxOverloadRetries: 3,
+  });
+  const hBusy = makeReceiver();
+  busy.rotation.dispatch({ origin: "https://generativelanguage.googleapis.com", path: "/v1beta/models/gemini-4-hydrogen:streamGenerateContent", headers: { authorization: "Bearer AIzaSyFAKEpi" }, body: "{}" }, hBusy);
+  await flush(40);
+  assert.equal(busy.target.attempts.length, 4, "1 первая попытка + 3 повтора");
+  assert.ok(busy.target.attempts.every((a) => a.key === "AIzaSyFAKEpi"), "повторы идут тем же ключом");
+  assert.equal(hBusy.rec.status, 503, "после исчерпания пи получает настоящий 503");
+  assert.deepEqual(overload.map((i) => i.delayMs), [1, 2, 4], "экспоненциальные паузы");
+  assert.deepEqual(overload.map((i) => i.attempt), [1, 2, 3]);
+  assert.equal(overload[0].total, 3);
+  assert.deepEqual(stopped, [{ status: 503, reason: "overloaded" }], "исчерпание — через onNoRotate");
+  assert.equal(busy.rotator.activeKey(), "AIzaSyFAKEpi", "ключ остаётся активным");
+  assert.equal(busy.rotator.cooldownLeft("AIzaSyFAKEpi", Date.now(), "gemini-4-hydrogen"), 0, "ключа в кулдауне нет");
 
   // 404 тоже не ротируется (мёртвая модель — не повод менять ключ)
   const t404 = makeRotation({ poolKeys: ["AIzaSyFAKEb"], respond: () => ({ status: 404, body: "нет модели" }) });

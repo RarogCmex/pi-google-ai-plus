@@ -33,7 +33,7 @@ import {
   type TransportRetryConfig as CoreTransportRetryConfig,
   type UndiciModuleLike,
 } from "@rarogcmex/pi-egress-core";
-import { KeyRotator, maskKey, BILLING_COOLDOWN_MS, type RotationRequest } from "./keys.ts";
+import { KeyRotator, maskKey, BILLING_COOLDOWN_MS, type RotationPick, type RotationRequest } from "./keys.ts";
 import { t } from "./i18n.ts";
 import {
   isConnectClassError,
@@ -319,7 +319,13 @@ type RotationAttemptOutcome =
   | { type: "delivered" }
   | { type: "error"; error: unknown };
 
-const ROTATABLE_STATUSES = new Set([429, 401, 403, 400, 402]);
+/**
+ * Статусы, которые ротация принимает решение: буферизирует ответ и ждёт
+ * вердикта классификатора. 503 добавлен 2026-12-06: `UNAVAILABLE` «high
+ * demand» — перегрузка модели, а не ключа, поэтому вердикт — повтор тем же
+ * ключом (см. `OVERLOAD_*`). Остальные 5xx транспорт уже повторил до ротации.
+ */
+const ROTATABLE_STATUSES = new Set([429, 401, 403, 400, 402, 503]);
 
 export function callHandlerMethod(real: Record<string, unknown> | null, name: string, ...args: unknown[]): unknown {
   const fn = real?.[name];
@@ -457,6 +463,12 @@ export interface RotationLayerOptions {
   maxAttempts?: number;
   onCooldownWait?: (ms: number) => void;
   onNoRotate?: (info: { status: number; reason: string }) => void;
+  /** 503 «high demand»: пауза перед повтором тем же ключом. */
+  onOverloadRetry?: (info: { status: number; delayMs: number; attempt: number; total: number }) => void;
+  /** Задержки/потолок повторов перегрузки (тесты ужимают до миллисекунд). */
+  overloadRetryBaseMs?: number;
+  overloadRetryMaxMs?: number;
+  maxOverloadRetries?: number;
   log?: (stage: string, label: string, payload: unknown) => void;
 }
 
@@ -487,11 +499,27 @@ function concatBytes(chunks: Uint8Array[]): Uint8Array {
 
 export type RotationVerdict =
   | { kind: "rotate"; reason: "quota" | "key-invalid" | "permission" | "billing" }
+  /** 503 «high demand»: ключ и квота не при чём — повтор тем же ключом после паузы. */
+  | { kind: "retry"; reason: "overloaded" }
   | { kind: "stop"; reason: "entitlement" | "geo" | "other" };
+
+/**
+ * 503 `UNAVAILABLE` «This model is currently experiencing high demand»:
+ * перегрузка на стороне модели, а не ключа. Ключ жив, квота не тронута,
+ * поэтому ключ не кулдаунится и не ротируется (см. `key-check.ts`: тот же
+ * диалект там — `busy`). Транспорт уже повторяет 5xx пять раз с экспонентой
+ * 2→30 с; этот слой — последний рубеж после исчерпания того бюджета.
+ */
+export const OVERLOAD_RETRY_BASE_MS = 5_000;
+export const OVERLOAD_RETRY_MAX_MS = 30_000;
+export const MAX_OVERLOAD_RETRIES = 3;
+
+const OVERLOAD_RE = /high demand|temporarily|unavailable|overload/;
 
 export function classifyRotationResponse(status: number, bodyText: string): RotationVerdict {
   const low = bodyText.toLowerCase();
   if (/location is not supported|not available in your country/.test(low)) return { kind: "stop", reason: "geo" };
+  if (status === 503 && OVERLOAD_RE.test(low)) return { kind: "retry", reason: "overloaded" };
   if (/prepayment credits are depleted|insufficient credits|billing account is disabled/.test(low)) {
     return { kind: "rotate", reason: "billing" };
   }
@@ -543,10 +571,19 @@ async function runRotationLoop(
     let lastKey: string | undefined;
     let lastResponse: BufferedRotationResponse | undefined;
     let attempts = 0;
+    /** Повтор после 503 «high demand»: тот же ключ, минуя `pick` и его лимиты. */
+    let forcedKey: string | undefined;
+    let overloadRetries = 0;
 
     for (;;) {
       if (controller.aborted) return;
-      const pick = request.pick(now());
+      let pick: RotationPick;
+      if (forcedKey !== undefined) {
+        pick = { kind: "key", key: forcedKey };
+        forcedKey = undefined;
+      } else {
+        pick = request.pick(now());
+      }
       if (pick.kind === "exhausted") {
         if (lastResponse) {
           options.onExhausted?.({ attempts, status: lastResponse.status });
@@ -593,7 +630,39 @@ async function runRotationLoop(
       lastKey = key;
       const bodyText = new TextDecoder().decode(concatBytes(outcome.response.chunks));
       const verdict = classifyRotationResponse(outcome.response.status, bodyText);
+      if (verdict.kind === "retry") {
+        const base = options.overloadRetryBaseMs ?? OVERLOAD_RETRY_BASE_MS;
+        const cap = options.overloadRetryMaxMs ?? OVERLOAD_RETRY_MAX_MS;
+        const limit = options.maxOverloadRetries ?? MAX_OVERLOAD_RETRIES;
+        overloadRetries += 1;
+        const delayMs = Math.min(cap, base * 2 ** (overloadRetries - 1));
+        if (overloadRetries > limit) {
+          options.rotator.markDelivered(key, request.model);
+          options.onNoRotate?.({ status: outcome.response.status, reason: verdict.reason });
+          options.log?.(
+            "rotation-overload-exhausted",
+            `503 «high demand»: ${overloadRetries - 1} повтора не помогли — отдаю ${outcome.response.status}`,
+            {},
+          );
+          deliverBufferedResponse(real, controller, outcome.response);
+          return;
+        }
+        options.onOverloadRetry?.({ status: outcome.response.status, delayMs, attempt: overloadRetries, total: limit });
+        options.log?.(
+          "rotation-overload",
+          `503 «high demand»: пауза ${delayMs} мс, повторяю ключ ${maskKey(key)} (ключ и квота не при чём)`,
+          {},
+        );
+        const aborted = await interruptibleDelay(delayMs, controller);
+        if (aborted || controller.aborted) return;
+        forcedKey = key;
+        continue;
+      }
       if (verdict.kind === "stop") {
+        // Ответ всё равно дошёл до пи (ошибка, но доставка): ключ живой и
+        // остаётся липким, чтобы не терять prompt-кэш проекта. Кулдауна здесь
+        // нет — его не ставит ни одна stop-ветка.
+        options.rotator.markDelivered(key, request.model);
         options.onNoRotate?.({ status: outcome.response.status, reason: verdict.reason });
         options.log?.("rotation-stop", `${verdict.reason}: отдаю ${outcome.response.status} без смены ключа`, {});
         deliverBufferedResponse(real, controller, outcome.response);

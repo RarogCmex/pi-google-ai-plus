@@ -702,6 +702,10 @@ export const MESSAGES = {
     en: "Google 429: all pool keys are in cooldown — waiting {seconds}s (interrupt with Esc)",
     ru: "Google 429: все ключи пула в кулдауне — жду {seconds} с (прерывается по Esc)",
   },
+  rotationOverloadRetry: {
+    en: "Google {status} (model is overloaded): retrying the same key in {seconds}s (attempt {attempt} of {total}, interrupt with Esc)",
+    ru: "Google {status} (модель перегружена): повторяю тот же ключ через {seconds} с (попытка {attempt} из {total}, прерывается по Esc)",
+  },
   rotationToggled: {
     en: "pi-google-ai-plus: key rotation {state} (env: GOOGLE_KEY_ROTATION)",
     ru: "pi-google-ai-plus: ротация ключей {state} (среда: GOOGLE_KEY_ROTATION)",
@@ -802,24 +806,6 @@ export const MESSAGES = {
     ru: "; обёртка установлена без ротации — /reload или перезапуск подхватит пул",
   },
 
-  // ── Мёртвые модели (тикеты 08/12) ────────────────────────────────────
-  deadObservedMarked: {
-    en: "Google {status}: {modelId} — reported dead ({reason}). Try another model.",
-    ru: "Google {status}: {modelId} — помечена мёртвой ({reason}). Попробуйте другую модель.",
-  },
-  deadObservedUnknown: {
-    en: "Google {status}: {modelId} — no model with this id in the live catalog. Try another model.",
-    ru: "Google {status}: {modelId} — модели с таким id нет в живом каталоге. Попробуйте другую модель.",
-  },
-  deadOnSelect: {
-    en: "⚠ {modelId}: reported dead on Google ({reason}). Requests will likely fail — you can still try, or pick another model.",
-    ru: "⚠ {modelId}: помечена мёртвой на Google ({reason}). Запросы скорее всего не пройдут — можно попробовать, либо выбрать другую модель.",
-  },
-  deadMissingKnown: {
-    en: "⚠ {modelId}: was absent from the live Google catalog at the last discovery ({discoveredAt}). Requests may fail.",
-    ru: "⚠ {modelId}: отсутствовала в живом каталоге Google при последнем обнаружении ({discoveredAt}). Запросы могут не пройти.",
-  },
-
   // ── Ответы провайдера (наблюдатель и хук) ────────────────────────────
   respRateLimit: {
     en: "Google 429 (rate limit) on {modelId}{retryAfter}{ref}",
@@ -834,16 +820,12 @@ export const MESSAGES = {
     ru: " · нет заголовка retry-after",
   },
   respError: {
-    en: "Google {status} on {modelId}{dead} · retry or pick another model{ref}",
-    ru: "Google {status} на {modelId}{dead} · повторите или выберите другую модель{ref}",
+    en: "Google {status} on {modelId} · retry or pick another model{ref}",
+    ru: "Google {status} на {modelId} · повторите или выберите другую модель{ref}",
   },
   respErrorPlain: {
     en: "Google {status} on {modelId}{ref}",
     ru: "Google {status} на {modelId}{ref}",
-  },
-  respDeadNote: {
-    en: " — reported dead ({reason})",
-    ru: " — помечена мёртвой ({reason})",
   },
   respRef: {
     en: " · request {id}",

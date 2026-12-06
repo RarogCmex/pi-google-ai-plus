@@ -29,8 +29,8 @@
 - `extensions/discovery.ts` — разбор `GET /v1beta/models`, фильтр не-чат
   моделей, классификация против каталога pi.
 - `extensions/dead-models.ts` — модели без free-tier квоты; данные с датами
-  проб. Значения видны пользователю (`{reason}` в уведомлениях) — никаких
-  внутренних идентификаторов.
+  проб. Это справочные данные для `discover`/скриптов, а не предупреждение
+  пользователю: на платном тарифе те же id работают (проверено 2026-12-06).
 - `extensions/store.ts`, `extensions/merge-models.ts` — идемпотентная запись
   моделей в `<agentDir>/models.json` с леджером владения (только свои `id`).
   `agentDir` = `getAgentDir()` (`$PI_CODING_AGENT_DIR`, иначе `~/.pi/agent`) —

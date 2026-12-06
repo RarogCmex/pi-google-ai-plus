@@ -51,7 +51,7 @@ import {
   type UndiciModuleLike,
 } from "@rarogcmex/pi-egress-core";
 import { type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { agentFile, applyFiles, contextFilePath, loadState, loadDiscoveryReport, rollbackFiles, writeDiscovered, modelsJsonPath, stateFilePath } from "./store.ts";
+import { agentFile, applyFiles, contextFilePath, loadState, rollbackFiles, writeDiscovered, modelsJsonPath, stateFilePath } from "./store.ts";
 import { parseModelsResponse, classifyDiscovery, isAddableFamily, isChatModel } from "./discovery.ts";
 import { KeyPool, KeyRotator, maskKey, BILLING_COOLDOWN_MS, DEFAULT_KEYS_FILE_NAME, interpolateEnvValue, parseKeysFileContent, parseMaxRotationAttempts } from "./keys.ts";
 import {
@@ -198,9 +198,6 @@ const notifiedQuarantines = new Set<string>();
 /** Таймауты маршрута «модель × выход»: одно уведомление на пару за сессию. */
 const notifiedRouteTimeouts = new Set<string>();
 let proxyEmptyPoolNotified = false;
-// Критерий приёмки №2 (ошибка запроса): наблюдатель диспетчера видит 404/410,
-// которые минуют `after_provider_response`. Уведомляем один раз на модель+статус.
-const notifiedDeadResponses = new Set<string>();
 // Диагностика 429/5xx после повторов: не чаще раза в минуту на модель+статус,
 // чтобы ретрай-цикл пи не заваливал пользователя одинаковыми предупреждениями.
 const lastDiagnosticNotify = new Map<string, number>();
@@ -741,6 +738,23 @@ function ensureTransportInstalled(): void {
           debug("google-rotation-wait", `все ключи в кулдауне, жду ${ms} мс`, {});
           proxyState.notify?.(t("rotationCooldownWait", { seconds }), "info");
         },
+        onOverloadRetry: (info: { status: number; delayMs: number; attempt: number; total: number }) => {
+          const seconds = Math.max(1, Math.round(info.delayMs / 1000));
+          debug(
+            "google-rotation-overload",
+            `503 «high demand»: пауза ${info.delayMs} мс, повтор ${info.attempt}/${info.total}`,
+            { пауза_мс: info.delayMs, попытка: info.attempt },
+          );
+          proxyState.notify?.(
+            t("rotationOverloadRetry", {
+              status: info.status,
+              seconds,
+              attempt: info.attempt,
+              total: info.total,
+            }),
+            "info",
+          );
+        },
         log: (stage: string, label: string, payload: unknown) => debug(stage, label, payload),
       }
     : undefined;
@@ -840,22 +854,6 @@ function ensureTransportInstalled(): void {
       onObserved: (status, headers) => {
         metrics.noteResponse(status);
         debug("google-response", `status=${status}`, { status, headers });
-        if (status === 404 || status === 410) {
-          // Уведомляем только для запросов с известной моделью: внутренние запросы
-          // без модельного контекста (префлайт, дискавери) не должны пугать пользователя.
-          if (!lastGoogleModelId) return;
-          const key = `${status}:${lastGoogleModelId}`;
-          if (!notifiedDeadResponses.has(key)) {
-            notifiedDeadResponses.add(key);
-            const dead = DEAD_MODELS[lastGoogleModelId];
-            proxyState.notify?.(
-              dead
-                ? t("deadObservedMarked", { status, modelId: lastGoogleModelId, reason: dead })
-                : t("deadObservedUnknown", { status, modelId: lastGoogleModelId }),
-              "warning",
-            );
-          }
-        }
       },
       onDiagnostic: (d: NimDiagnostic) => {
         debug("google-diagnostic", `status=${d.status}`, d);
@@ -1184,22 +1182,6 @@ export default function piGoogleAiPlus(pi: ExtensionAPI): void {
     notifyProxyPoolIntro(ctx.ui);
     notifyProxyIntro(ctx.ui);
     notifyRotationIntro(ctx.ui);
-    const dead = DEAD_MODELS[event.model.id];
-    if (dead) {
-      ctx.ui.notify(
-        t("deadOnSelect", { modelId: event.model.id, reason: dead }),
-        "warning",
-      );
-      return;
-    }
-    // Динамическое предупреждение по итогам живого обнаружения (тикет 12).
-    const report = loadDiscoveryReport();
-    if (report?.missingKnown.includes(event.model.id)) {
-      ctx.ui.notify(
-        t("deadMissingKnown", { modelId: event.model.id, discoveredAt: report.discoveredAt }),
-        "warning",
-      );
-    }
   });
 
   pi.on("thinking_level_select", (_event, ctx) => {
@@ -1251,16 +1233,7 @@ export default function piGoogleAiPlus(pi: ExtensionAPI): void {
         "warning",
       );
     } else if (status === 404 || status === 410) {
-      const dead = DEAD_MODELS[modelId];
-      ctx.ui.notify(
-        t("respError", {
-          status,
-          modelId,
-          dead: dead ? t("respDeadNote", { reason: dead }) : "",
-          ref,
-        }),
-        "warning",
-      );
+      ctx.ui.notify(t("respError", { status, modelId, ref }), "warning");
     } else {
       ctx.ui.notify(t("respErrorPlain", { status, modelId, ref }), "warning");
     }
