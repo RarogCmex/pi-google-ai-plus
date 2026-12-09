@@ -624,6 +624,15 @@ export const MESSAGES = {
     en: "Google sent “high demand” ({bytes} bytes) inside an already started response — cannot retry without duplicating output; the error goes to pi",
     ru: "Google прислал «high demand» ({bytes} байт) внутри уже начатого ответа — повторить без дубля вывода нельзя, ошибка уходит в пи",
   },
+  // Failover по выходам кольца: connect-ошибка одного выхода — не ответ.
+  connectFailoverRetry: {
+    en: "Proxy exit unreachable ({detail}): retrying through another exit (attempt {attempt} of {total})",
+    ru: "Выход прокси недоступен ({detail}): повторяю через другой выход (попытка {attempt} из {total})",
+  },
+  connectFailoverExhausted: {
+    en: "All proxy exits failed ({detail}) after {attempts} attempts — returning the error to pi. Pool status: /google-ai-plus proxy",
+    ru: "Все выходы прокси недоступны ({detail}) после {attempts} попыток — отдаю ошибку пи. Статус пула: /google-ai-plus proxy",
+  },
   // Обрыв потока без finish_reason: pi сам ретраит «ended without …», поэтому
   // уведомление приходит только когда повторы исчерпаны.
   streamTruncated: {

@@ -1269,6 +1269,164 @@ export function withInBandOverloadRetry(target: DispatchTarget, config: InBandOv
 }
 
 /* ------------------------------------------------------------------ */
+/* Failover по выходам кольца при connect-ошибках                        */
+/* ------------------------------------------------------------------ */
+
+/**
+ * Выходы кольца умирают на уровне TCP (живой замер 2026-12-05…09):
+ * `fetch failed: Connect Timeout Error (attempted address: 103.133.69.139:1080,
+ * timeout: 10000ms) (UND_ERR_CONNECT_TIMEOUT)`, реже `ECONNRESET` /
+ * `EHOSTUNREACH`. Кольцо само карантинит виновный выход и ставит обход
+ * «модель × выход», но сам запрос не повторяет: ошибка уходит в пи, и
+ * пользователь видит упавший ход ровно тогда, когда рядом в пуле живые выходы.
+ *
+ * Слой стоит НАД кольцом (один dispatch = один выход), поэтому повтор — это
+ * новый dispatch: кольцо выберет другого соседа, потому что виновный уже в
+ * карантине. Повтор только до первого ответа: если стрим уже начался,
+ * повторять нельзя (часть вывода у пи). Не-connect ошибки не трогаем —
+ * это работа ротации и пи.
+ */
+export interface ConnectFailoverConfig {
+  /** Всего попыток включая первую (1..N). */
+  maxAttempts: number;
+  baseMs: number;
+  maxMs: number;
+  isConnectError?: (err: unknown) => boolean;
+  /** Есть ли куда переключаться (пул > 1). Без альтернатив повтор бессмыслен. */
+  hasAlternatives?: () => boolean;
+  onRetry?: (info: { attempt: number; total: number; delayMs: number; detail: string }) => void;
+  onExhausted?: (info: { attempts: number; detail: string }) => void;
+  log?: (stage: string, label: string, payload: unknown) => void;
+}
+
+type ConnectOutcome = { kind: "delivered" } | { kind: "error"; error: unknown };
+
+function dispatchConnectAttempt(
+  target: DispatchTarget,
+  opts: Record<string, unknown>,
+  real: Record<string, unknown> | null,
+): Promise<ConnectOutcome> {
+  return new Promise((resolve) => {
+    const controller = new RotationController();
+    let settled = false;
+    const call = (name: string, ...args: unknown[]): unknown => callHandlerMethod(real, name, ...args);
+    const finish = (outcome: ConnectOutcome): void => {
+      if (settled) return;
+      settled = true;
+      resolve(outcome);
+    };
+    try {
+      target.dispatch(opts, {
+        onRequestStart(conn: unknown, context: unknown) {
+          controller.target = conn as never;
+          if (!controller.forwardedStart) {
+            controller.forwardedStart = true;
+            call("onRequestStart", controller, context);
+          }
+        },
+        onResponseStarted() {
+          call("onResponseStarted");
+        },
+        onResponseStart(conn: unknown, status: number, headers: unknown, statusMessage: unknown) {
+          controller.target = conn as never;
+          call("onResponseStart", controller, status, headers, statusMessage);
+          // Ответ пошёл — дальше падение уже нельзя лечить повтором.
+          finish({ kind: "delivered" });
+        },
+        onResponseData(_conn: unknown, chunk: unknown) {
+          return call("onResponseData", controller, chunk);
+        },
+        onResponseEnd(trailers: unknown) {
+          return call("onResponseEnd", controller, trailers);
+        },
+        onResponseError(conn: unknown, err: unknown) {
+          if (conn) controller.target = conn as never;
+          // Ответ уже пошёл — ошибка принадлежит пи, а не повороту failover.
+          if (settled) {
+            call("onResponseError", controller, err);
+            return;
+          }
+          finish({ kind: "error", error: err });
+        },
+        onRequestUpgrade(conn: unknown, status: number, headers: unknown, socket: unknown) {
+          controller.target = conn as never;
+          finish({ kind: "delivered" });
+          return call("onRequestUpgrade", controller, status, headers, socket);
+        },
+      });
+    } catch (err) {
+      finish({ kind: "error", error: err });
+    }
+  });
+}
+
+/** Код/строка причины — в журнал без креденшелов выхода. */
+function connectErrorDetail(err: unknown): string {
+  const record = err as { code?: unknown; message?: unknown; cause?: unknown } | null;
+  if (record && typeof record.code === "string") return record.code;
+  const cause = record?.cause as { code?: unknown; message?: unknown } | undefined;
+  if (cause && typeof cause.code === "string") return cause.code;
+  const message = record && typeof record.message === "string" ? record.message : String(err);
+  return redactProxyCredentials(message).slice(0, 160);
+}
+
+export function withConnectFailover(target: DispatchTarget, config: ConnectFailoverConfig): SelectiveDispatcherHandle {
+  const isConnect = config.isConnectError ?? ((err: unknown): boolean => isConnectClassError(err));
+  return {
+    dispatch(opts: unknown, handler: unknown): boolean {
+      const real = (handler && typeof handler === "object" ? handler : null) as Record<string, unknown> | null;
+      const record = (opts ?? {}) as Record<string, unknown>;
+      const signal = record.signal as { aborted: boolean; reason?: unknown } | undefined;
+      void bufferRequestBody(record.body, signal)
+        .then(async (body): Promise<void> => {
+          const total = Math.max(1, config.maxAttempts);
+          for (let attempt = 1; ; attempt++) {
+            if (signal?.aborted) return;
+            const outcome = await dispatchConnectAttempt(target, { ...record, body }, real);
+            if (outcome.kind === "delivered") return;
+            const detail = connectErrorDetail(outcome.error);
+            const noAlternatives = config.hasAlternatives?.() === false;
+            if (!isConnect(outcome.error) || attempt >= total || noAlternatives) {
+              if (isConnect(outcome.error)) {
+                if (noAlternatives) {
+                  config.log?.(
+                    "connect-failover-single",
+                    `единственный выход недоступен (${detail}) — повторять некуда`,
+                    { detail },
+                  );
+                } else {
+                  config.onExhausted?.({ attempts: attempt, detail });
+                  config.log?.(
+                    "connect-failover-exhausted",
+                    `выход недоступен (${detail}): ${attempt} попыток не помогли — ошибка уходит в пи`,
+                    { attempts: attempt, detail },
+                  );
+                }
+              }
+              deliverHandlerError(real, new RotationController(), outcome.error);
+              return;
+            }
+            const delayMs = Math.min(config.maxMs, config.baseMs * 2 ** (attempt - 1));
+            config.onRetry?.({ attempt, total: total - 1, delayMs, detail });
+            config.log?.(
+              "connect-failover",
+              `выход недоступен (${detail}): пауза ${delayMs} мс, повтор ${attempt}/${total - 1} на другом выходе`,
+              { attempt, total: total - 1, delayMs, detail },
+            );
+            const stop = await interruptibleDelay(delayMs, new RotationController());
+            if (stop || signal?.aborted) return;
+          }
+        })
+        .catch((err) => {
+          deliverHandlerError(real, new RotationController(), err);
+        });
+      return true;
+    },
+    ...forwardLifecycle(target),
+  };
+}
+
+/* ------------------------------------------------------------------ */
 /* Таймауты живого пути запроса (через pi-egress-core)                 */
 /* ------------------------------------------------------------------ */
 
@@ -1487,6 +1645,11 @@ export interface InstallOptions {
    * `GOOGLE_TRANSPORT_RETRY=0` — HTTP-слой этот диалект не видит.
    */
   inBandOverload?: InBandOverloadConfig;
+  /**
+   * Повтор на другом выходе при connect-ошибке (кольцо): применяется только
+   * когда есть пул — менять выход имеет смысл только там.
+   */
+  connectFailover?: ConnectFailoverConfig;
   geoGuard?: (href: string) => Omit<GeoGuardConfig, "href">;
   rotation?: RotationLayerOptions;
   /** Общий `DispatcherHub` v1: регистрация `https://generativelanguage.googleapis.com` на приоритете 100. */
@@ -1515,6 +1678,8 @@ let lastRegisteredLegacyUrl: string | undefined;
 let lastRegisteredRotation: boolean | undefined;
 /** Ставился ли слой «503 внутри 200-стрима» — часть ключа идемпотентности. */
 let lastRegisteredInBand: boolean | undefined;
+/** Ставился ли failover по выходам — часть ключа идемпотентности. */
+let lastRegisteredConnectFailover: boolean | undefined;
 let lastRegisteredMetaSource: string | undefined;
 
 export function getGoogleDirectDispatcher(): DispatchTarget | undefined {
@@ -1557,6 +1722,7 @@ export function ensureDispatcherInstalled(deps: DispatcherDeps, options: Install
     const legacyUrl = mode === "legacy" ? options.proxyUrl!.toString() : undefined;
     const hasRotation = Boolean(options.rotation);
     const hasInBand = Boolean(options.inBandOverload);
+    const hasConnectFailover = Boolean(options.connectFailover && options.proxyPool);
     const metaSource = typeof options.hubMeta?.source === "string" ? options.hubMeta.source : undefined;
     const routeRegistered = hub.listRoutes().some((r) => r.id === routeId);
     const isHubGlobal =
@@ -1570,6 +1736,7 @@ export function ensureDispatcherInstalled(deps: DispatcherDeps, options: Install
       lastRegisteredLegacyUrl === legacyUrl &&
       lastRegisteredRotation === hasRotation &&
       lastRegisteredInBand === hasInBand &&
+      lastRegisteredConnectFailover === hasConnectFailover &&
       lastRegisteredMetaSource === metaSource
     ) {
       return { installed: false, already: true, dispatcher: current, googleDirect: lastGoogleDirect };
@@ -1599,7 +1766,9 @@ export function ensureDispatcherInstalled(deps: DispatcherDeps, options: Install
       lastRing = ring;
       lastRingRotator = pool.rotator;
       lastGoogleDirect = undefined;
-      rawGoogleTarget = ring;
+      rawGoogleTarget = options.connectFailover
+        ? withConnectFailover(ring, options.connectFailover)
+        : ring;
     } else if (options.proxyUrl) {
       legacyBase = deps.createProxyAgent(options.proxyUrl);
       rawGoogleTarget = stackInner(legacyBase, maskedLegacyUrl!);
@@ -1642,6 +1811,7 @@ export function ensureDispatcherInstalled(deps: DispatcherDeps, options: Install
     lastRegisteredLegacyUrl = legacyUrl;
     lastRegisteredRotation = hasRotation;
     lastRegisteredInBand = hasInBand;
+    lastRegisteredConnectFailover = hasConnectFailover;
     lastRegisteredMetaSource = metaSource;
 
     if (prevRing && prevRing !== lastRing) {
@@ -1679,7 +1849,7 @@ export function ensureDispatcherInstalled(deps: DispatcherDeps, options: Install
     lastRing = ring;
     lastRingRotator = pool.rotator;
     lastGoogleDirect = undefined;
-    googleTarget = ring;
+    googleTarget = options.connectFailover ? withConnectFailover(ring, options.connectFailover) : ring;
   } else {
     legacyBase = options.proxyUrl ? deps.createProxyAgent(options.proxyUrl) : (current as DispatchTarget);
     googleTarget = stackInner(legacyBase, maskedLegacyUrl ?? "direct");

@@ -264,6 +264,20 @@ function transportRetryEnabled(): boolean {
   return !(raw === "0" || raw === "false" || raw === "no" || raw === "off");
 }
 
+// Failover по выходам кольца: connect-ошибка одного выхода не должна быть
+// ошибкой хода — повтор идёт через другого соседа (виновный уже в карантине).
+// Паузы короче статусных: TCP-отказ виден сразу, ждать нечего.
+const CONNECT_FAILOVER = {
+  maxAttempts: parseRetryAttempts(process.env.GOOGLE_CONNECT_FAILOVER_ATTEMPTS, 3),
+  baseMs: 250,
+  maxMs: 2_000,
+};
+
+function connectFailoverEnabled(): boolean {
+  const raw = process.env.GOOGLE_CONNECT_FAILOVER?.trim().toLowerCase();
+  return !(raw === "0" || raw === "false" || raw === "no" || raw === "off");
+}
+
 /** 503 внутри 200-стрима: выключатель отдельный (`GOOGLE_INBAND_OVERLOAD=0`). */
 function inBandRetryEnabled(): boolean {
   const raw = process.env.GOOGLE_INBAND_OVERLOAD?.trim().toLowerCase();
@@ -959,6 +973,29 @@ function ensureTransportInstalled(): void {
             },
           }
         : undefined,
+      // Failover по выходам: connect-ошибка (Connect Timeout / ECONNRESET /
+      // EHOSTUNREACH) на одном выходе — повтор на другом, а не ошибка хода.
+      connectFailover:
+        ringMode && connectFailoverEnabled()
+          ? {
+              ...CONNECT_FAILOVER,
+              // Пул из одного выхода: переключаться некуда, повтор — трата времени.
+              hasAlternatives: () => proxyPool.refresh().length > 1,
+              onRetry: (info) => {
+                metrics.retries++;
+                journal("connect-failover", `выход недоступен (${info.detail}): повтор ${info.attempt}/${info.total}`, info);
+                proxyState.notify?.(t("connectFailoverRetry", { detail: info.detail, attempt: info.attempt, total: info.total }), "info");
+              },
+              onExhausted: (info) => {
+                journal("connect-failover-exhausted", `выходы недоступны (${info.detail}): ${info.attempts} попыток`, info);
+                proxyState.notify?.(t("connectFailoverExhausted", { detail: info.detail, attempts: info.attempts }), "error");
+              },
+              log: (stage: string, label: string, payload: unknown) => {
+                debug(stage, label, payload);
+                journal(stage, label, payload);
+              },
+            }
+          : undefined,
       // Гео-страж: Google блокирует вызовы по географии выхода (400 «User
       // location is not supported»). Слой читает тело ошибки и карантинит
       // выход, чтобы следующая попытка пи ушла через соседа. Ставится всегда,
