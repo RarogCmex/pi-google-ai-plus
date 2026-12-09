@@ -917,6 +917,358 @@ export function withGeoGuard(target: DispatchTarget, config: GeoGuardConfig): Se
 }
 
 /* ------------------------------------------------------------------ */
+/* 503 внутри 200-стрима («in-band» перегрузка)                          */
+/* ------------------------------------------------------------------ */
+
+/**
+ * Google умеет отдавать `503 UNAVAILABLE` НЕ статусом, а чанком внутри
+ * успешного SSE-ответа: `200` → `data: {"error":{…},"code":503,…}`. SDK
+ * `@google/genai` бросает такое как `ApiError` (`got status: UNAVAILABLE. …`),
+ * минуя все HTTP-слои: `RetryAgent` видит `200` и ничего не повторяет,
+ * ротация тоже не срабатывает — статус уже доставлен. Живой замер
+ * 2026-12-09 (сессия 01a243cc): `rotation-delivered` в 04:51:44, ошибка в пи
+ * в 04:51:52 — ровно этот случай.
+ *
+ * Этот слой буферизует НАЧАЛО стрима, пока не станет ясно, что это:
+ *  - чанк с `error` до первого контента → попытка считается неуспешной и
+ *    повторяется (соединение обрывается, пауза — как у транспортного повтора);
+ *  - первый чанк с `candidates` / `usageMetadata` / `promptFeedback` → это
+ *    настоящий ответ: буфер сразу отдаётся пи, дальше — прозрачный проход;
+ *  - ошибка после начала контента → повторить нельзя (ответ уже частично
+ *    отдан); событие пишется в журнал, решение — за пи.
+ *
+ * Классификация ретраебельности — порт тикета 29 `pi-nvidia-plus` (там та же
+ * болезнь: `200` + SSE `{"error":{…"temporarily overloaded"}}`). Два разных
+ * диалекта в двух плагинах — цена копипасты: когда то же самое понадобится
+ * третий раз, слой стоит вынести в `@rarogcmex/pi-egress-core`.
+ */
+export const IN_BAND_PEEK_MAX_BYTES = 65_536;
+const IN_BAND_WATCH_MAX_BYTES = IN_BAND_PEEK_MAX_BYTES * 8;
+
+export type SseChunkVerdict = "content" | "error" | "unknown";
+
+/** Вердикт по одной строке SSE: это контент, ошибка сервера или служебная строка. */
+export function classifySseLine(line: string): SseChunkVerdict {
+  const trimmed = line.trim();
+  if (trimmed.length === 0 || trimmed.startsWith(":") || trimmed.startsWith("event:") || trimmed.startsWith("id:")) {
+    return "unknown";
+  }
+  const payload = trimmed.startsWith("data:") ? trimmed.slice(5).trim() : trimmed;
+  if (payload === "[DONE]") return "content";
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(payload);
+  } catch {
+    return "unknown";
+  }
+  if (!parsed || typeof parsed !== "object") return "unknown";
+  const record = parsed as Record<string, unknown>;
+  const error = record.error;
+  if (error && typeof error === "object") return "error";
+  if (record.candidates !== undefined || record.usageMetadata !== undefined || record.promptFeedback !== undefined) {
+    return "content";
+  }
+  return "unknown";
+}
+
+/** Потоковый сниффер SSE: кормится чанками, говорит, что видит. */export function createSseSniffer(maxBytes: number = IN_BAND_PEEK_MAX_BYTES): { feed(chunk: Uint8Array): SseChunkVerdict; bytes(): number } {
+  const decoder = new TextDecoder();
+  let rest = "";
+  let seen = 0;
+  return {
+    feed(chunk: Uint8Array): SseChunkVerdict {
+      seen += chunk.length;
+      rest += decoder.decode(chunk, { stream: true });
+      for (;;) {
+        const newline = rest.indexOf("\n");
+        if (newline < 0) break;
+        const line = rest.slice(0, newline);
+        rest = rest.slice(newline + 1);
+        const verdict = classifySseLine(line);
+        if (verdict !== "unknown") return verdict;
+      }
+      return seen >= maxBytes ? "content" : "unknown";
+    },
+    bytes: () => seen,
+  };
+}
+
+/**
+ * Текст ошибки из уже накопленного начала потока — чтобы отличить перегрузку
+ * от детерминированного отказа (фильтр, невалидный запрос, контекст).
+ * Правило взято у тикета 29 `pi-nvidia-plus`: повторять имеет смысл только то,
+ * что пройдёт само.
+ */
+export function inBandErrorMessage(chunks: Uint8Array[]): string | undefined {
+  const text = new TextDecoder().decode(concatBytes(chunks));
+  for (const line of text.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed.startsWith("data:")) continue;
+    const payload = trimmed.slice(5).trim();
+    if (!payload.startsWith("{")) continue;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(payload);
+    } catch {
+      continue;
+    }
+    if (!parsed || typeof parsed !== "object") continue;
+    const error = (parsed as Record<string, unknown>).error;
+    if (!error || typeof error !== "object") continue;
+    const record = error as Record<string, unknown>;
+    for (const key of ["message", "detail", "title", "status"]) {
+      const value = record[key];
+      if (typeof value === "string" && value.trim().length > 0) return value;
+    }
+    return JSON.stringify(record);
+  }
+  return undefined;
+}
+
+const IN_BAND_NON_RETRYABLE_RE =
+  /content.?filter|invalid|unauthoriz|forbidden|permission|denied|authenticat|api.?key|insufficient.?quota|out of budget|quota exceeded|billing|context.?(length|window)|exceeds.{0,20}context|too long|bad request|malformed|unsupported|not.?(found|supported)|deprecated|moderation/i;
+const IN_BAND_RETRYABLE_RE =
+  /overload|temporaril|rate.?limit|too many requests|retry|try again|later|unavailable|capacity|resource.?exhausted|server.?error|internal.?error|bad.?gateway|gateway.?time|timed?.?out|timeout|upstream|\b429\b|\b50[0234]\b|\b524\b|high demand/i;
+
+/** Повторять ли in-band ошибку: non-retryable → сразу пи, неизвестное → повтор. */
+export function inBandErrorRetryable(message: string | undefined): boolean {
+  if (message === undefined) return true;
+  if (IN_BAND_NON_RETRYABLE_RE.test(message)) return false;
+  if (IN_BAND_RETRYABLE_RE.test(message)) return true;
+  return true;
+}
+
+export interface InBandOverloadConfig {
+  /** Сколько раз повторить до отдачи ошибки пи. */
+  maxRetries: number;
+  baseMs: number;
+  maxMs: number;
+  onRetry?: (info: { attempt: number; total: number; delayMs: number }) => void;
+  onExhausted?: (info: { attempts: number }) => void;
+  onMidStream?: (info: { bytes: number }) => void;
+  log?: (stage: string, label: string, payload: unknown) => void;
+}
+
+type InBandOutcome =
+  | { kind: "delivered" }
+  /** Ошибка до контента: `deliver` отдаёт буфер пи, если бюджет кончился. */
+  | { kind: "inband"; deliver: () => void }
+  | { kind: "error"; error: unknown };
+
+function isEventStream(headers: unknown): boolean {
+  return /text\/event-stream/i.test(headersToRecord(headers)["content-type"] ?? "");
+}
+
+function dispatchInBandAttempt(
+  target: DispatchTarget,
+  opts: Record<string, unknown>,
+  real: Record<string, unknown> | null,
+  config: InBandOverloadConfig,
+): Promise<InBandOutcome> {
+  return new Promise((resolve) => {
+    const controller = new RotationController();
+    let mode: "pending" | "peek" | "streaming" | "paused" = "pending";
+    let settled = false;
+    let startedSeen = false;
+    let buffered: { status: number; headers: unknown; statusMessage: unknown; chunks: Uint8Array[] } | undefined;
+    let sniffer = createSseSniffer();
+    let watchBytes = 0;
+    const call = (name: string, ...args: unknown[]): unknown => callHandlerMethod(real, name, ...args);
+
+    const releaseStart = (): void => {
+      if (!startedSeen) return;
+      startedSeen = false;
+      call("onResponseStarted");
+    };
+
+    /** Отдать пи то, что уже накопили, и дальше не вмешиваться. */
+    const flush = (): void => {
+      if (!buffered) return;
+      const snapshot = buffered;
+      buffered = undefined;
+      mode = "streaming";
+      releaseStart();
+      call("onResponseStart", controller, snapshot.status, snapshot.headers, snapshot.statusMessage);
+      for (const chunk of snapshot.chunks) call("onResponseData", controller, chunk);
+    };
+
+    const finish = (outcome: InBandOutcome): void => {
+      if (settled) return;
+      settled = true;
+      resolve(outcome);
+    };
+
+    target.dispatch(opts, {
+      onRequestStart(conn: unknown, context: unknown) {
+        controller.target = conn as never;
+        if (!controller.forwardedStart) {
+          controller.forwardedStart = true;
+          call("onRequestStart", controller, context);
+        }
+      },
+      onResponseStarted() {
+        startedSeen = true;
+        if (mode === "streaming") {
+          startedSeen = false;
+          call("onResponseStarted");
+        }
+      },
+      onResponseStart(conn: unknown, status: number, headers: unknown, statusMessage: unknown) {
+        controller.target = conn as never;
+        if (status !== 200 || !isEventStream(headers)) {
+          mode = "streaming";
+          releaseStart();
+          call("onResponseStart", controller, status, headers, statusMessage);
+          finish({ kind: "delivered" });
+          return;
+        }
+        mode = "peek";
+        buffered = { status, headers, statusMessage, chunks: [] };
+      },
+      onResponseData(_conn: unknown, chunk: unknown) {
+        const bytes = chunk instanceof Uint8Array ? chunk : new TextEncoder().encode(String(chunk));
+        if (mode === "streaming") {
+          call("onResponseData", controller, bytes);
+          // Ошибка после начала контента: повторить нельзя (часть ответа уже у
+          // пи), но событие обязано остаться в журнале.
+          if (watchBytes < IN_BAND_WATCH_MAX_BYTES) {
+            watchBytes += bytes.length;
+            if (sniffer.feed(bytes) === "error") {
+              config.onMidStream?.({ bytes: watchBytes });
+              config.log?.("inband-overload-midstream", "503 пришёл после начала ответа — повтора нет, ошибка уходит в пи", {
+                bytes: watchBytes,
+              });
+            }
+          }
+          return undefined;
+        }
+        if (mode === "peek" && buffered) {
+          buffered.chunks.push(bytes);
+          const verdict = sniffer.feed(bytes);
+          if (verdict === "error") {
+            const deliver = (): void => {
+              mode = "paused";
+              flush();
+              call("onResponseEnd", controller, {});
+            };
+            // Детерминированный отказ (фильтр, невалидный запрос) повтором не
+            // лечится — отдаём пи сразу, бюджет не жжём.
+            if (!inBandErrorRetryable(inBandErrorMessage(buffered.chunks))) {
+              const detail = inBandErrorMessage(buffered.chunks) ?? "";
+              config.log?.("inband-nonretryable", `ошибка в стриме без повтора: ${detail.slice(0, 160)}`, {});
+              mode = "paused";
+              flush();
+              call("onResponseEnd", controller, {});
+              finish({ kind: "delivered" });
+              controller.abort();
+              return undefined;
+            }
+            // До решения о повторе события этого потока пи не отдаём; abort
+            // закроет соединение, его onResponseError/end — уже не наши.
+            mode = "paused";
+            finish({ kind: "inband", deliver });
+            controller.abort();
+          } else if (verdict === "content") {
+            flush();
+            // После старта контента следим только за журналом.
+            sniffer = createSseSniffer();
+          }
+        }
+        return undefined;
+      },
+      onResponseEnd(trailers: unknown) {
+        if (mode === "streaming") return call("onResponseEnd", controller, trailers);
+        if (mode === "peek" && buffered) {
+          // Стрим кончился, а контента не было: отдаём пи как есть (пустой или
+          // служебный), повторять нечего.
+          flush();
+          call("onResponseEnd", controller, trailers);
+          finish({ kind: "delivered" });
+        }
+        return undefined;
+      },
+      onResponseError(conn: unknown, err: unknown) {
+        if (conn) controller.target = conn as never;
+        if (mode === "paused") return undefined;
+        if (mode === "peek") {
+          buffered = undefined;
+          finish({ kind: "error", error: err });
+          return;
+        }
+        call("onResponseError", controller, err);
+        return undefined;
+      },
+      onRequestUpgrade(conn: unknown, status: number, headers: unknown, socket: unknown) {
+        controller.target = conn as never;
+        mode = "streaming";
+        finish({ kind: "delivered" });
+        return call("onRequestUpgrade", controller, status, headers, socket);
+      },
+    });
+  });
+}
+
+async function runInBandLoop(
+  target: DispatchTarget,
+  opts: Record<string, unknown>,
+  real: Record<string, unknown> | null,
+  config: InBandOverloadConfig,
+): Promise<void> {
+  const signal = opts.signal as { aborted?: boolean } | undefined;
+  const gone = (): boolean => signal?.aborted === true;
+  let attempt = 0;
+  for (;;) {
+    if (gone()) return;
+    const outcome = await dispatchInBandAttempt(target, opts, real, config);
+    if (outcome.kind === "error") {
+      deliverHandlerError(real, new RotationController(), outcome.error);
+      return;
+    }
+    if (outcome.kind !== "inband") return;
+    attempt += 1;
+    if (attempt > config.maxRetries) {
+      config.onExhausted?.({ attempts: attempt - 1 });
+      config.log?.(
+        "inband-overload-exhausted",
+        `503 в стриме: ${attempt - 1} повторов не помогли — отдаю поток как есть`,
+        { attempts: attempt - 1 },
+      );
+      outcome.deliver();
+      return;
+    }
+    const delayMs = Math.min(config.maxMs, config.baseMs * 2 ** (attempt - 1));
+    config.onRetry?.({ attempt, total: config.maxRetries, delayMs });
+    config.log?.(
+      "inband-overload",
+      `503 внутри 200-стрима: пауза ${delayMs} мс, повтор ${attempt}/${config.maxRetries}`,
+      { attempt, total: config.maxRetries, delayMs },
+    );
+    const controller = new RotationController();
+    const stop = await interruptibleDelay(delayMs, controller);
+    if (stop || gone()) return;
+  }
+}
+
+export function withInBandOverloadRetry(target: DispatchTarget, config: InBandOverloadConfig): SelectiveDispatcherHandle {
+  return {
+    dispatch(opts: unknown, handler: unknown): boolean {
+      const real = (handler && typeof handler === "object" ? handler : null) as Record<string, unknown> | null;
+      const record = (opts ?? {}) as Record<string, unknown>;
+      const signal = record.signal as { aborted: boolean; reason?: unknown } | undefined;
+      // Тело должно пережить повтор: у fetch это одноразовый стрим.
+      // (Когда слой стоит под ротацией, тело уже буферизовано — no-op.)
+      void bufferRequestBody(record.body, signal)
+        .then((body) => runInBandLoop(target, { ...record, body }, real, config))
+        .catch((err) => {
+          deliverHandlerError(real, new RotationController(), err);
+        });
+      return true;
+    },
+    ...forwardLifecycle(target),
+  };
+}
+
+/* ------------------------------------------------------------------ */
 /* Таймауты живого пути запроса (через pi-egress-core)                 */
 /* ------------------------------------------------------------------ */
 
@@ -1130,6 +1482,11 @@ export interface InstallOptions {
   onDiagnostic?: (diagnostic: NimDiagnostic) => void;
   onProxyError?: (message: string, cause: unknown) => void;
   retry?: TransportRetryConfig;
+  /**
+   * 503 внутри 200-стрима: повтор до начала контента. Ставится даже когда
+   * `GOOGLE_TRANSPORT_RETRY=0` — HTTP-слой этот диалект не видит.
+   */
+  inBandOverload?: InBandOverloadConfig;
   geoGuard?: (href: string) => Omit<GeoGuardConfig, "href">;
   rotation?: RotationLayerOptions;
   /** Общий `DispatcherHub` v1: регистрация `https://generativelanguage.googleapis.com` на приоритете 100. */
@@ -1156,6 +1513,8 @@ let lastRegisteredRouteId: string | undefined;
 let lastRegisteredMode: HubRegistrationMode | undefined;
 let lastRegisteredLegacyUrl: string | undefined;
 let lastRegisteredRotation: boolean | undefined;
+/** Ставился ли слой «503 внутри 200-стрима» — часть ключа идемпотентности. */
+let lastRegisteredInBand: boolean | undefined;
 let lastRegisteredMetaSource: string | undefined;
 
 export function getGoogleDirectDispatcher(): DispatchTarget | undefined {
@@ -1184,18 +1543,20 @@ export function ensureDispatcherInstalled(deps: DispatcherDeps, options: Install
       options.retry && deps.createRetryAgent
         ? withTransparentRetry(guarded, options.retry, { createRetryAgent: deps.createRetryAgent })
         : guarded;
-    return options.rotation ? withKeyRotation(retried, options.rotation) : retried;
+    const sniffed = options.inBandOverload ? withInBandOverloadRetry(retried, options.inBandOverload) : retried;
+    return options.rotation ? withKeyRotation(sniffed, options.rotation) : sniffed;
   };
 
   if (hasHub) {
     const hub = options.hub!;
-    if (!hasPool && !options.proxyUrl && !options.rotation && !options.direct) {
+    if (!hasPool && !options.proxyUrl && !options.rotation && !options.direct && !options.inBandOverload) {
       return { installed: false, already: false };
     }
     const routeId = options.hubRouteId ?? "pi-google-ai-plus";
     const mode: HubRegistrationMode = hasPool ? "ring" : options.proxyUrl ? "legacy" : "direct";
     const legacyUrl = mode === "legacy" ? options.proxyUrl!.toString() : undefined;
     const hasRotation = Boolean(options.rotation);
+    const hasInBand = Boolean(options.inBandOverload);
     const metaSource = typeof options.hubMeta?.source === "string" ? options.hubMeta.source : undefined;
     const routeRegistered = hub.listRoutes().some((r) => r.id === routeId);
     const isHubGlobal =
@@ -1208,6 +1569,7 @@ export function ensureDispatcherInstalled(deps: DispatcherDeps, options: Install
       lastRegisteredMode === mode &&
       lastRegisteredLegacyUrl === legacyUrl &&
       lastRegisteredRotation === hasRotation &&
+      lastRegisteredInBand === hasInBand &&
       lastRegisteredMetaSource === metaSource
     ) {
       return { installed: false, already: true, dispatcher: current, googleDirect: lastGoogleDirect };
@@ -1279,6 +1641,7 @@ export function ensureDispatcherInstalled(deps: DispatcherDeps, options: Install
     lastRegisteredMode = mode;
     lastRegisteredLegacyUrl = legacyUrl;
     lastRegisteredRotation = hasRotation;
+    lastRegisteredInBand = hasInBand;
     lastRegisteredMetaSource = metaSource;
 
     if (prevRing && prevRing !== lastRing) {
@@ -1301,7 +1664,7 @@ export function ensureDispatcherInstalled(deps: DispatcherDeps, options: Install
   if (isOurDispatcher(current)) {
     return { installed: false, already: true, dispatcher: current, googleDirect: lastGoogleDirect };
   }
-  if (!hasPool && !options.proxyUrl && !options.rotation) return { installed: false, already: false };
+  if (!hasPool && !options.proxyUrl && !options.rotation && !options.inBandOverload) return { installed: false, already: false };
 
   let googleTarget: DispatchTarget;
   let legacyBase: DispatchTarget | undefined;

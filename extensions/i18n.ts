@@ -619,6 +619,11 @@ export const MESSAGES = {
     en: "Google overloaded (“{reason}”): {attempts} attempts did not help — returning the error to pi",
     ru: "Google перегружен («{reason}»): {attempts} попыток не помогли — отдаю ошибку пи",
   },
+  // Ошибка внутри уже начатого ответа: повторить нельзя без дубля вывода.
+  inbandOverloadMidStream: {
+    en: "Google sent “high demand” ({bytes} bytes) inside an already started response — cannot retry without duplicating output; the error goes to pi",
+    ru: "Google прислал «high demand» ({bytes} байт) внутри уже начатого ответа — повторить без дубля вывода нельзя, ошибка уходит в пи",
+  },
   // Обрыв потока без finish_reason: pi сам ретраит «ended without …», поэтому
   // уведомление приходит только когда повторы исчерпаны.
   streamTruncated: {

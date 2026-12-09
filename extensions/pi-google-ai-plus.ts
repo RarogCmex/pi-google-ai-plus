@@ -252,8 +252,21 @@ const rotationMaxAttempts = parseMaxRotationAttempts(process.env.GOOGLE_ROTATION
 // UNAVAILABLE («model is currently experiencing high demand»), плюс 429 с
 // выбранной квотой. Статусные повторы ундичи это лечат, поэтому откат чуть
 // длиннее ротационного: перегрузка сервиса рассасывается медленнее бакета ключа.
+/** 503 в SSE-чанке успешного ответа: тот же экспоненциальный откат, что у 5xx. */
+const IN_BAND_OVERLOAD = {
+  maxRetries: parseRetryAttempts(process.env.GOOGLE_INBAND_OVERLOAD_RETRY_ATTEMPTS, 4),
+  baseMs: 2_000,
+  maxMs: 30_000,
+};
+
 function transportRetryEnabled(): boolean {
   const raw = process.env.GOOGLE_TRANSPORT_RETRY?.trim().toLowerCase();
+  return !(raw === "0" || raw === "false" || raw === "no" || raw === "off");
+}
+
+/** 503 внутри 200-стрима: выключатель отдельный (`GOOGLE_INBAND_OVERLOAD=0`). */
+function inBandRetryEnabled(): boolean {
+  const raw = process.env.GOOGLE_INBAND_OVERLOAD?.trim().toLowerCase();
   return !(raw === "0" || raw === "false" || raw === "no" || raw === "off");
 }
 
@@ -915,6 +928,34 @@ function ensureTransportInstalled(): void {
                 }),
                 "info",
               );
+            },
+          }
+        : undefined,
+      // 503 внутри 200-стрима: Google присылает перегрузку чанком SSE, а не
+      // статусом. HTTP-слой этого не видит (ответ уже 200), ротация тоже —
+      // поэтому есть свой слой с буферизацией начала потока.
+      inBandOverload: inBandRetryEnabled()
+        ? {
+            ...IN_BAND_OVERLOAD,
+            onRetry: (info) => {
+              metrics.retries++;
+              const seconds = Math.max(1, Math.round(info.delayMs / 1000));
+              journal("inband-overload", `503 в стриме: повтор ${info.attempt}/${info.total} через ${seconds} с`, info);
+              proxyState.notify?.(
+                t("retryScheduledInBand", { reason: "high demand", seconds, attempt: info.attempt, total: info.total }),
+                "info",
+              );
+            },
+            onExhausted: (info) => {
+              journal("inband-overload-exhausted", `503 в стриме: ${info.attempts} повторов не помогли — отдаю ошибку пи`, info);
+              proxyState.notify?.(t("retryInBandExhausted", { reason: "high demand", attempts: info.attempts }), "warning");
+            },
+            onMidStream: (info) => {
+              proxyState.notify?.(t("inbandOverloadMidStream", { bytes: info.bytes }), "warning");
+            },
+            log: (stage: string, label: string, payload: unknown) => {
+              debug(stage, label, payload);
+              journal(stage, label, payload);
             },
           }
         : undefined,
