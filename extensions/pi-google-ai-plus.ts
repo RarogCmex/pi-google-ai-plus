@@ -95,6 +95,7 @@ import { isTruncatedStreamError } from "./stream-errors.ts";
 import { classifyDegenerate, toDegenerateSource, type DegenerateVerdict } from "./degenerate.ts";
 import { DEAD_MODELS } from "./dead-models.ts";
 import { SessionMetrics } from "./metrics.ts";
+import { formatTransportTail, recordTransportEvent } from "./transport-journal.ts";
 import { t } from "./i18n.ts";
 import { completeArgs, formatCommandLine, googleAiPlusArgSuggestions, googleAiPlusCommands, setDynamicPinIds } from "./commands.ts";
 import {
@@ -109,6 +110,7 @@ import {
   GOOGLE_ORIGIN,
   getGoogleDirectDispatcher,
   getProxyEndpointAgent,
+  MAX_OVERLOAD_RETRIES,
   type NimDiagnostic,
   type RequestTimeoutConfig,
 } from "./proxy.ts";
@@ -155,6 +157,18 @@ const debugLogPath = (): string => agentFile("google-ai-plus-debug.log");
 // словарь причин и правило «значения видны пользователю» — в шапке того
 // модуля и в test/dead-models.test.ts.
 export { DEAD_MODELS };
+
+/**
+ * Журнал транспорта пишется ВСЕГДА (в отличие от `debug`): разбор 503 после
+ * факта иначе невозможен. Успешные ответы (200) не пишем — иначе файл забьётся
+ * обычными ходами; всё, что слой счёл событием (статус ≠ 200, план повтора,
+ * стадия ротации, карантин/таймаут выхода), пишется.
+ */
+function journal(stage: string, label: string, payload: unknown): void {
+  const status = payload && typeof payload === "object" && "status" in payload ? (payload as { status?: unknown }).status : undefined;
+  if (stage === "google-response" && status === 200) return;
+  recordTransportEvent(stage, label, payload);
+}
 
 function debug(stage: string, label: string, payload: unknown): void {
   if (!DEBUG) return;
@@ -684,6 +698,8 @@ function ensureTransportInstalled(): void {
         getPoolKeys: () => keyPool.refresh(),
         enabled: () => keyRotationState.enabled,
         maxAttempts: rotationMaxAttempts,
+        // Бюджет повторов на 503 «high demand»: ручка рядом с транспортной.
+        maxOverloadRetries: parseRetryAttempts(process.env.GOOGLE_OVERLOAD_RETRY_ATTEMPTS, MAX_OVERLOAD_RETRIES),
         onSwitch: (info: { from: string; to: string; status: number }) => {
           metrics.keySwitches++;
           debug("google-rotation-switch", `${maskKey(info.from)} → ${maskKey(info.to)}`, {
@@ -745,6 +761,12 @@ function ensureTransportInstalled(): void {
             `503 «high demand»: пауза ${info.delayMs} мс, повтор ${info.attempt}/${info.total}`,
             { пауза_мс: info.delayMs, попытка: info.attempt },
           );
+          journal("rotation-overload", `503 «high demand»: повтор ${info.attempt}/${info.total} через ${seconds} с`, {
+            status: info.status,
+            delayMs: info.delayMs,
+            attempt: info.attempt,
+            total: info.total,
+          });
           proxyState.notify?.(
             t("rotationOverloadRetry", {
               status: info.status,
@@ -755,7 +777,10 @@ function ensureTransportInstalled(): void {
             "info",
           );
         },
-        log: (stage: string, label: string, payload: unknown) => debug(stage, label, payload),
+        log: (stage: string, label: string, payload: unknown) => {
+          debug(stage, label, payload);
+          journal(stage, label, payload);
+        },
       }
     : undefined;
   // Таймауты живого пути (исследование 10, §3): надзор — самый внутренний слой
@@ -854,6 +879,7 @@ function ensureTransportInstalled(): void {
       onObserved: (status, headers) => {
         metrics.noteResponse(status);
         debug("google-response", `status=${status}`, { status, headers });
+        journal("google-response", `ответ ${status}`, { status });
       },
       onDiagnostic: (d: NimDiagnostic) => {
         debug("google-diagnostic", `status=${d.status}`, d);
@@ -879,6 +905,7 @@ function ensureTransportInstalled(): void {
               metrics.retries++;
               debug("google-retry", `статус=${info.status}, повтор ${info.attempt}, задержка ${info.delayMs} мс`, info);
               const seconds = Math.max(1, Math.round(info.delayMs / 1000));
+              journal("google-retry", `повтор ${info.status} через ${seconds} с`, info);
               proxyState.notify?.(
                 t("retryScheduled", {
                   status: info.status,
@@ -1400,16 +1427,20 @@ export default function piGoogleAiPlus(pi: ExtensionAPI): void {
           })
         : t("statusRotationNoPool");
       const model = ctx.model;
+      // Хвост журнала транспорта — единственный след после пика 503/429.
+      const tail = formatTransportTail(2);
+      const journalState = tail ? t("statusJournalTail", { tail }) : undefined;
+      const tailSuffix = journalState ? `; ${journalState}` : "";
       if (!model || model.provider !== PROVIDER) {
         ctx.ui.notify(
-          `pi-google-ai-plus (${auto}; ${proxy}${retryState ? `; ${retryState}` : ""}; ${rotationState}; ${metricsState}): ${t("statusNotNvidia", { model: model ? `${model.provider}/${model.id}` : "none" })}`,
+          `pi-google-ai-plus (${auto}; ${proxy}${retryState ? `; ${retryState}` : ""}; ${rotationState}; ${metricsState}${tailSuffix}): ${t("statusNotNvidia", { model: model ? `${model.provider}/${model.id}` : "none" })}`,
           "info",
         );
         return;
       }
       const level = ctx.thinkingLevel;
       ctx.ui.notify(
-        `pi-google-ai-plus (${auto}; ${proxy}${retryState ? `; ${retryState}` : ""}; ${rotationState}; ${metricsState}): ${t("statusModel", {
+        `pi-google-ai-plus (${auto}; ${proxy}${retryState ? `; ${retryState}` : ""}; ${rotationState}; ${metricsState}${tailSuffix}): ${t("statusModel", {
           modelId: model.id,
           level: ctx.thinkingLevel ?? "?",
           exit: proxyPoolActive()
@@ -1418,7 +1449,7 @@ export default function piGoogleAiPlus(pi: ExtensionAPI): void {
               ? maskProxy(proxyState.url)
               : t("statusExitDirect"),
           keys: keyPool.refresh().length,
-        })}`,
+        })}${tailSuffix}`,
         "info",
       );
   };

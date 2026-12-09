@@ -16,6 +16,9 @@ import {
   classifyRotationResponse,
   DEFAULT_ROTATION_COOLDOWN_MS,
   MAX_ROTATION_COOLDOWN_MS,
+  MAX_OVERLOAD_RETRIES,
+  OVERLOAD_RETRY_BASE_MS,
+  OVERLOAD_RETRY_MAX_MS,
 } from "../extensions/proxy.ts";
 import { KeyRotator, maskKey, BILLING_COOLDOWN_MS, DEFAULT_MAX_ROTATION_ATTEMPTS } from "../extensions/keys.ts";
 
@@ -532,6 +535,15 @@ function makeRotation(opts: {
   assert.deepEqual(stopped, [{ status: 503, reason: "overloaded" }], "исчерпание — через onNoRotate");
   assert.equal(busy.rotator.activeKey(), "AIzaSyFAKEpi", "ключ остаётся активным");
   assert.equal(busy.rotator.cooldownLeft("AIzaSyFAKEpi", Date.now(), "gemini-4-hydrogen"), 0, "ключа в кулдауне нет");
+
+  // 7.2 Боевой бюджет перегрузки: пик «high demand» держится дольше 30 с
+  // (живой замер 2026-12-06), поэтому повторов не три, а пять.
+  assert.equal(MAX_OVERLOAD_RETRIES, 5);
+  const prodDelays = Array.from({ length: MAX_OVERLOAD_RETRIES }, (_, i) =>
+    Math.min(OVERLOAD_RETRY_MAX_MS, OVERLOAD_RETRY_BASE_MS * 2 ** i),
+  );
+  assert.deepEqual(prodDelays, [5_000, 10_000, 20_000, 30_000, 30_000], "паузы 5/10/20/30/30 с");
+  assert.equal(prodDelays.reduce((a, b) => a + b, 0), 95_000, "суммарное ожидание перегрузки ≈95 с");
 
   // 404 тоже не ротируется (мёртвая модель — не повод менять ключ)
   const t404 = makeRotation({ poolKeys: ["AIzaSyFAKEb"], respond: () => ({ status: 404, body: "нет модели" }) });

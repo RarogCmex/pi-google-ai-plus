@@ -508,11 +508,14 @@ export type RotationVerdict =
  * перегрузка на стороне модели, а не ключа. Ключ жив, квота не тронута,
  * поэтому ключ не кулдаунится и не ротируется (см. `key-check.ts`: тот же
  * диалект там — `busy`). Транспорт уже повторяет 5xx пять раз с экспонентой
- * 2→30 с; этот слой — последний рубеж после исчерпания того бюджета.
+ * 2→4→8→16→30 с (≈60 с); этот слой — последний рубеж после исчерпания того
+ * бюджета, ещё 5/10/20/30/30 с (≈95 с). Живой замер 2026-12-06 (сессия
+ * 01a243cc): пик «high demand» держится дольше 30 с, поэтому три повтора
+ * (35 с) не покрывали его и 503 долетал до пи как ошибка хода.
  */
 export const OVERLOAD_RETRY_BASE_MS = 5_000;
 export const OVERLOAD_RETRY_MAX_MS = 30_000;
-export const MAX_OVERLOAD_RETRIES = 3;
+export const MAX_OVERLOAD_RETRIES = 5;
 
 const OVERLOAD_RE = /high demand|temporarily|unavailable|overload/;
 

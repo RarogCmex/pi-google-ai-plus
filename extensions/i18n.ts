@@ -668,6 +668,10 @@ export const MESSAGES = {
     en: "transparent retry (429/5xx + in-band overload): off (GOOGLE_TRANSPORT_RETRY)",
     ru: "прозрачный повтор (429/5xx + in-band перегрузка): выкл (GOOGLE_TRANSPORT_RETRY)",
   },
+  statusJournalTail: {
+    en: "transport journal: {tail}",
+    ru: "журнал транспорта: {tail}",
+  },
 
   // ── Ротация ключей (тикет 15) ────────────────────────────────────────
   rotationIntro: {
