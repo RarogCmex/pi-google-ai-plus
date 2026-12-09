@@ -18,6 +18,7 @@ import assert from "node:assert/strict";
 import { getOrCreateDispatcherHub, resetHubForTests } from "@rarogcmex/pi-egress-core";
 import {
   ensureDispatcherInstalled,
+  isExitTransportError,
   withConnectFailover,
   GOOGLE_ORIGIN,
   type ConnectFailoverConfig,
@@ -29,6 +30,17 @@ import { ProxyRotator } from "../extensions/proxy-pool.ts";
 function connectError(code = "UND_ERR_CONNECT_TIMEOUT"): Error {
   const err = new Error(`Connect Timeout Error (attempted address: 103.133.69.139:1080, timeout: 10000ms) (${code})`);
   (err as NodeJS.ErrnoException).code = code;
+  return err;
+}
+
+/** Точный диалект пи: `fetch failed: Headers timeout after 60000 ms (CODE)`. */
+function headersTimeoutError(): Error {
+  const cause = Object.assign(new Error("Headers timeout after 60000 ms (PI_GOOGLE_AI_PLUS_HEADERS_TIMEOUT)"), {
+    code: "PI_GOOGLE_AI_PLUS_HEADERS_TIMEOUT",
+    timeoutKind: "headers",
+    timeoutMs: 60_000,
+  });
+  const err = Object.assign(new TypeError(`fetch failed: ${cause.message}`), { cause });
   return err;
 }
 
@@ -232,6 +244,41 @@ const OPTS = { origin: GOOGLE_ORIGIN, path: "/v1beta/models/gemini-4-hydrogen:st
   assert.equal(retries.length, 0);
   assert.equal(exhausted.length, 0, "это не «все выходы упали», а «другого нет»");
   assert.ok(events.some((e) => e.stage === "connect-failover-single"));
+}
+
+/* ── 5c. Headers timeout — тот же повод сменить выход, что и TCP-отказ ──── */
+
+{
+  const timeout = headersTimeoutError();
+  assert.equal(isExitTransportError(timeout), true, "headers timeout — транспортная ошибка выхода");
+  const target = makeTarget([{ error: timeout }, { body: "data: ok\n" }]);
+  const { config, retries } = makeConfig();
+  const layer = withConnectFailover(target, config);
+  const rec = makeReceiver();
+
+  layer.dispatch(OPTS, rec);
+  await until(() => rec.ended);
+
+  assert.equal(target.attempts.length, 2, "60 с тишины на одном выходе — пробуем соседа");
+  assert.equal(rec.status, 200, "пи видит ответ, а не таймаут");
+  assert.equal(retries.length, 1);
+  assert.equal(retries[0].detail, "PI_GOOGLE_AI_PLUS_HEADERS_TIMEOUT", "в журнал/уведомление — код, без кредов");
+}
+
+/* ── 5d. Бюджет времени: не ждать три раза по 60 с ────────────────────── */
+
+{
+  const target = makeTarget([{ error: headersTimeoutError() }]);
+  const { config, events, retries } = makeConfig({ maxAttempts: 3, budgetMs: 0 });
+  const layer = withConnectFailover(target, config);
+  const rec = makeReceiver();
+
+  layer.dispatch(OPTS, rec);
+  await until(() => rec.error !== undefined);
+
+  assert.equal(target.attempts.length, 1, "бюджет исчерпан — второй минуты ожидания не будет");
+  assert.equal(retries.length, 0);
+  assert.ok(events.some((e) => e.stage === "connect-failover-budget"));
 }
 
 /* ── 6. Проводка: слой над кольцом реально меняет выход ─────────────────── */

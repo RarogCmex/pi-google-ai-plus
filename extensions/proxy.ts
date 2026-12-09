@@ -37,6 +37,7 @@ import { KeyRotator, maskKey, BILLING_COOLDOWN_MS, type RotationPick, type Rotat
 import { t } from "./i18n.ts";
 import {
   isConnectClassError,
+  isRequestTimeoutError,
   maskProxy,
   redactProxyCredentials,
   type ProxyRotator,
@@ -127,6 +128,19 @@ export function formatDiagnostic(d: NimDiagnostic): string {
 /** CONNECT-класс ошибок прокси: делегирует единому классификатору ядра. */
 export function isProxyConnectError(err: unknown): boolean {
   return isConnectClassError(err);
+}
+
+/**
+ * Транспортная ошибка выхода — повод сменить выход, а не отдавать ошибку пи:
+ *  - connect-класс (`UND_ERR_CONNECT_TIMEOUT`, `ECONNRESET`, `EHOSTUNREACH`, …) —
+ *    туннель не открылся;
+ *  - headers/body timeout (`PI_GOOGLE_AI_PLUS_HEADERS_TIMEOUT`, `UND_ERR_BODY_TIMEOUT`,
+ *    живой текст `fetch failed: Headers timeout after 60000 ms (…)`) — туннель
+ *    открылся, а ответа нет; кольцо ставит обход «модель × выход» (TTL),
+ *    значит следующий pick возьмёт соседа.
+ */
+export function isExitTransportError(err: unknown): boolean {
+  return isConnectClassError(err) || isRequestTimeoutError(err);
 }
 
 /** Понятная ошибка при недоступном прокси (креденшелы маскируются). */
@@ -1273,12 +1287,15 @@ export function withInBandOverloadRetry(target: DispatchTarget, config: InBandOv
 /* ------------------------------------------------------------------ */
 
 /**
- * Выходы кольца умирают на уровне TCP (живой замер 2026-12-05…09):
- * `fetch failed: Connect Timeout Error (attempted address: 103.133.69.139:1080,
- * timeout: 10000ms) (UND_ERR_CONNECT_TIMEOUT)`, реже `ECONNRESET` /
- * `EHOSTUNREACH`. Кольцо само карантинит виновный выход и ставит обход
- * «модель × выход», но сам запрос не повторяет: ошибка уходит в пи, и
- * пользователь видит упавший ход ровно тогда, когда рядом в пуле живые выходы.
+ * Выходы кольца умирают двумя способами (живой замер 2026-12-05…09):
+ *  - на уровне TCP: `fetch failed: Connect Timeout Error (attempted address:
+ *    103.133.69.139:1080, timeout: 10000ms) (UND_ERR_CONNECT_TIMEOUT)`,
+ *    реже `ECONNRESET` / `EHOSTUNREACH`;
+ *  - без ответа после открытого туннеля: `fetch failed: Headers timeout after
+ *    60000 ms (PI_GOOGLE_AI_PLUS_HEADERS_TIMEOUT)` — 60 с тишины, ход падает.
+ * Кольцо само карантинит виновный выход (connect) или ставит обход
+ * «модель × выход» (timeout), но сам запрос не повторяет: ошибка уходит в пи,
+ * и пользователь видит упавший ход ровно тогда, когда рядом живые выходы.
  *
  * Слой стоит НАД кольцом (один dispatch = один выход), поэтому повтор — это
  * новый dispatch: кольцо выберет другого соседа, потому что виновный уже в
@@ -1291,6 +1308,11 @@ export interface ConnectFailoverConfig {
   maxAttempts: number;
   baseMs: number;
   maxMs: number;
+  /**
+   * Потолок времени на всё (мс). Timeout-ошибки стоят десятков секунд каждая,
+   * поэтому три попытки вслепую — это три минуты: после бюджета сдаёмся сразу.
+   */
+  budgetMs?: number;
   isConnectError?: (err: unknown) => boolean;
   /** Есть ли куда переключаться (пул > 1). Без альтернатив повтор бессмыслен. */
   hasAlternatives?: () => boolean;
@@ -1369,9 +1391,8 @@ function connectErrorDetail(err: unknown): string {
   const message = record && typeof record.message === "string" ? record.message : String(err);
   return redactProxyCredentials(message).slice(0, 160);
 }
-
 export function withConnectFailover(target: DispatchTarget, config: ConnectFailoverConfig): SelectiveDispatcherHandle {
-  const isConnect = config.isConnectError ?? ((err: unknown): boolean => isConnectClassError(err));
+  const isConnect = config.isConnectError ?? ((err: unknown): boolean => isExitTransportError(err));
   return {
     dispatch(opts: unknown, handler: unknown): boolean {
       const real = (handler && typeof handler === "object" ? handler : null) as Record<string, unknown> | null;
@@ -1380,19 +1401,28 @@ export function withConnectFailover(target: DispatchTarget, config: ConnectFailo
       void bufferRequestBody(record.body, signal)
         .then(async (body): Promise<void> => {
           const total = Math.max(1, config.maxAttempts);
+          const startedAt = Date.now();
           for (let attempt = 1; ; attempt++) {
             if (signal?.aborted) return;
             const outcome = await dispatchConnectAttempt(target, { ...record, body }, real);
             if (outcome.kind === "delivered") return;
             const detail = connectErrorDetail(outcome.error);
             const noAlternatives = config.hasAlternatives?.() === false;
-            if (!isConnect(outcome.error) || attempt >= total || noAlternatives) {
+            const outOfBudget =
+              config.budgetMs !== undefined && attempt < total && Date.now() - startedAt >= config.budgetMs;
+            if (!isConnect(outcome.error) || attempt >= total || noAlternatives || outOfBudget) {
               if (isConnect(outcome.error)) {
                 if (noAlternatives) {
                   config.log?.(
                     "connect-failover-single",
                     `единственный выход недоступен (${detail}) — повторять некуда`,
                     { detail },
+                  );
+                } else if (outOfBudget && attempt < total) {
+                  config.log?.(
+                    "connect-failover-budget",
+                    `выход недоступен (${detail}): бюджет ${config.budgetMs} мс исчерпан — отдаю ошибку пи`,
+                    { attempts: attempt, detail, budgetMs: config.budgetMs },
                   );
                 } else {
                   config.onExhausted?.({ attempts: attempt, detail });

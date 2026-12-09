@@ -271,6 +271,8 @@ const CONNECT_FAILOVER = {
   maxAttempts: parseRetryAttempts(process.env.GOOGLE_CONNECT_FAILOVER_ATTEMPTS, 3),
   baseMs: 250,
   maxMs: 2_000,
+  // Timeout-ошибка стоит до 60 с, поэтому потолок на всё — две такие попытки.
+  budgetMs: 120_000,
 };
 
 function connectFailoverEnabled(): boolean {

@@ -2,12 +2,17 @@
 
 ## Unreleased
 
-- **Failover по выходам при connect-ошибках.** Живые ошибки хода в сессиях
-  2026-12-05…09: `fetch failed: Connect Timeout Error (attempted address:
-  103.133.69.139:1080, timeout: 10000ms) (UND_ERR_CONNECT_TIMEOUT)`, реже
-  `ECONNRESET` / `EHOSTUNREACH` / `EAI_AGAIN`. Кольцо такой выход карантинит и
-  ставит обход «модель × выход», но сам запрос не повторяет — ход падал при
-  живых соседях в пуле.
+- **Failover по выходам при транспортных ошибках выхода.** Живые ошибки хода в
+  сессиях 2026-12-05…09: `fetch failed: Connect Timeout Error (attempted
+  address: 103.133.69.139:1080, timeout: 10000ms) (UND_ERR_CONNECT_TIMEOUT)`,
+  реже `ECONNRESET` / `EHOSTUNREACH` / `EAI_AGAIN`, и отдельный класс —
+  `fetch failed: Headers timeout after 60000 ms
+  (PI_GOOGLE_AI_PLUS_HEADERS_TIMEOUT)`: туннель открыт, а ответа нет. Кольцо
+  первые карантинит, вторые ставит на обход «модель × выход», но сам запрос не
+  повторяет — ход падал при живых соседях в пуле. Классификатор —
+  `isExitTransportError` (connect-класс или request-timeout), плюс
+  `budgetMs: 120_000`: каждый timeout стоит до минуты, три попытки вслепую —
+  это три минуты.
   - `withConnectFailover` (`extensions/proxy.ts`) стоит НАД кольцом: один
     dispatch = один выход, поэтому повтор — новый dispatch, и `pick` берёт
     готового соседа (виновный уже в карантине). Бюджет 3 попытки, паузы
@@ -15,8 +20,7 @@
     `GOOGLE_CONNECT_FAILOVER_ATTEMPTS` (1..12) и `GOOGLE_CONNECT_FAILOVER=0`.
   - Повтор только до первого ответа: если стрим уже начался — ошибка уходит в
     пи как раньше (часть вывода в модели пи уже есть). Не-connect ошибки
-    не трогаются — это работа ротации и пи.
-  - Работает при включённой ротации выходов (дефолт). При `GOOGLE_PROXY_ROTATION=0`
+    не трогаются — это работа ротации и пи.  - Работает при включённой ротации выходов (дефолт). При `GOOGLE_PROXY_ROTATION=0`
     pin залочен на `pool[0]` — смены выхода не будет, вместо этого одно
     понятное уведомление и ошибка в пи.
   - `test/connect-failover.test.ts`: фейки диспетчера на все ветки и
