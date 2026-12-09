@@ -18,6 +18,7 @@ import assert from "node:assert/strict";
 import { getOrCreateDispatcherHub, resetHubForTests } from "@rarogcmex/pi-egress-core";
 import {
   ensureDispatcherInstalled,
+  isAbortLikeError,
   isExitTransportError,
   withConnectFailover,
   GOOGLE_ORIGIN,
@@ -244,6 +245,27 @@ const OPTS = { origin: GOOGLE_ORIGIN, path: "/v1beta/models/gemini-4-hydrogen:st
   assert.equal(retries.length, 0);
   assert.equal(exhausted.length, 0, "это не «все выходы упали», а «другого нет»");
   assert.ok(events.some((e) => e.stage === "connect-failover-single"));
+}
+
+/* ── 5b2. Аборт пи — не повод менять выход ─────────────────────────────── */
+
+{
+  const aborted = Object.assign(new Error("The operation was aborted"), { code: "UND_ERR_ABORTED", name: "AbortError" });
+  assert.equal(isAbortLikeError(aborted), true);
+  assert.equal(isAbortLikeError({ cause: aborted }), true, "аборт внутри cause тоже распознаётся");
+  assert.equal(isAbortLikeError(connectError()), false);
+
+  const target = makeTarget([{ error: aborted }]);
+  const { config, retries } = makeConfig();
+  const layer = withConnectFailover(target, config);
+  const rec = makeReceiver();
+
+  layer.dispatch(OPTS, rec);
+  await until(() => rec.error !== undefined);
+
+  assert.equal(target.attempts.length, 1, "отменённый запрос не повторяем по другим выходам");
+  assert.equal(retries.length, 0);
+  assert.strictEqual(rec.error, aborted);
 }
 
 /* ── 5c. Headers timeout — тот же повод сменить выход, что и TCP-отказ ──── */

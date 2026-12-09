@@ -961,6 +961,38 @@ const IN_BAND_WATCH_MAX_BYTES = IN_BAND_PEEK_MAX_BYTES * 8;
 
 export type SseChunkVerdict = "content" | "error" | "unknown";
 
+/**
+ * Есть ли в кандидате реальный вывод. Живой замер 2026-12-09 показал, зачем
+ * это нужно: Google присылает первым чанком пустую заготовку
+ * (`"parts":[{"text":""}]`), а через мгновение — `503` посреди стрима
+ * (68 случаев за 5 часов, у 22 из них буфер к моменту ошибки был 383 байта).
+ * Раньше мы считали такие чанки началом ответа и теряли шанс на повтор.
+ */
+function hasSubstantivePart(candidate: unknown): boolean {
+  if (!candidate || typeof candidate !== "object") return false;
+  const record = candidate as Record<string, unknown>;
+  if (record.finishReason !== undefined) return true;
+  const content = record.content;
+  if (!content || typeof content !== "object") return false;
+  const parts = (content as { parts?: unknown }).parts;
+  if (!Array.isArray(parts)) return false;
+  for (const part of parts) {
+    if (!part || typeof part !== "object") continue;
+    const p = part as Record<string, unknown>;
+    if (typeof p.text === "string" && p.text.trim().length > 0) return true;
+    for (const key of ["functionCall", "functionResponse", "executableCode", "codeExecutionResult", "inlineData", "fileData"]) {
+      if (p[key] !== undefined) return true;
+    }
+  }
+  return false;
+}
+
+/** Кандидаты с настоящим выводом (пустые заготовки — не в счёт). */
+function hasSubstantiveCandidates(candidates: unknown): boolean {
+  if (!Array.isArray(candidates)) return false;
+  return candidates.some((candidate) => hasSubstantivePart(candidate));
+}
+
 /** Вердикт по одной строке SSE: это контент, ошибка сервера или служебная строка. */
 export function classifySseLine(line: string): SseChunkVerdict {
   const trimmed = line.trim();
@@ -979,9 +1011,10 @@ export function classifySseLine(line: string): SseChunkVerdict {
   const record = parsed as Record<string, unknown>;
   const error = record.error;
   if (error && typeof error === "object") return "error";
-  if (record.candidates !== undefined || record.usageMetadata !== undefined || record.promptFeedback !== undefined) {
-    return "content";
-  }
+  if (record.usageMetadata !== undefined || record.promptFeedback !== undefined) return "content";
+  // `candidates` без вывода (например `"parts":[{"text":""}]`) — ещё не ответ:
+  // ждём дальше, чтобы успеть заметить перегрузку и повторить.
+  if (hasSubstantiveCandidates(record.candidates)) return "content";
   return "unknown";
 }
 
@@ -1087,6 +1120,8 @@ function dispatchInBandAttempt(
     let buffered: { status: number; headers: unknown; statusMessage: unknown; chunks: Uint8Array[] } | undefined;
     let sniffer = createSseSniffer();
     let watchBytes = 0;
+    let watchChunks: Uint8Array[] = [];
+    let watchTailBytes = 0;
     const call = (name: string, ...args: unknown[]): unknown => callHandlerMethod(real, name, ...args);
 
     const releaseStart = (): void => {
@@ -1147,11 +1182,19 @@ function dispatchInBandAttempt(
           // пи), но событие обязано остаться в журнале.
           if (watchBytes < IN_BAND_WATCH_MAX_BYTES) {
             watchBytes += bytes.length;
+            if (watchTailBytes < 4_096) {
+              watchChunks.push(bytes);
+              watchTailBytes += bytes.length;
+            }
             if (sniffer.feed(bytes) === "error") {
+              const detail = inBandErrorMessage(watchChunks) ?? "";
               config.onMidStream?.({ bytes: watchBytes });
               config.log?.("inband-overload-midstream", "503 пришёл после начала ответа — повтора нет, ошибка уходит в пи", {
                 bytes: watchBytes,
+                error: detail.slice(0, 160),
               });
+              watchChunks = [];
+              watchTailBytes = 0;
             }
           }
           return undefined;
@@ -1391,6 +1434,21 @@ function connectErrorDetail(err: unknown): string {
   const message = record && typeof record.message === "string" ? record.message : String(err);
   return redactProxyCredentials(message).slice(0, 160);
 }
+/**
+ * Аборт — не повод менять выход: это пи отменил запрос (Esc), а не выход умер.
+ * Живой журнал 2026-12-09 показывает `UND_ERR_ABORTED` в connect-failover —
+ * такие строки значили, что мы тратили попытки на уже отменённый запрос.
+ */
+export function isAbortLikeError(err: unknown): boolean {
+  let current: unknown = err;
+  for (let depth = 0; depth < 4 && current; depth++) {
+    const record = current as { name?: unknown; code?: unknown; cause?: unknown };
+    if (record.name === "AbortError" || record.code === "ABORT_ERR" || record.code === "UND_ERR_ABORTED") return true;
+    current = record.cause;
+  }
+  return false;
+}
+
 export function withConnectFailover(target: DispatchTarget, config: ConnectFailoverConfig): SelectiveDispatcherHandle {
   const isConnect = config.isConnectError ?? ((err: unknown): boolean => isExitTransportError(err));
   return {
@@ -1407,11 +1465,12 @@ export function withConnectFailover(target: DispatchTarget, config: ConnectFailo
             const outcome = await dispatchConnectAttempt(target, { ...record, body }, real);
             if (outcome.kind === "delivered") return;
             const detail = connectErrorDetail(outcome.error);
+            const cancelled = signal?.aborted === true || isAbortLikeError(outcome.error);
             const noAlternatives = config.hasAlternatives?.() === false;
             const outOfBudget =
               config.budgetMs !== undefined && attempt < total && Date.now() - startedAt >= config.budgetMs;
-            if (!isConnect(outcome.error) || attempt >= total || noAlternatives || outOfBudget) {
-              if (isConnect(outcome.error)) {
+            if (cancelled || !isConnect(outcome.error) || attempt >= total || noAlternatives || outOfBudget) {
+              if (!cancelled && isConnect(outcome.error)) {
                 if (noAlternatives) {
                   config.log?.(
                     "connect-failover-single",

@@ -123,6 +123,17 @@ const until = async (predicate: () => boolean, timeoutMs = 2_000): Promise<void>
     "content",
     "текст модели с словом error — не ошибка: смотрим только top-level",
   );
+  // Пустая заготовка — ещё не ответ: именно после такой Google присылает 503
+  // (живой замер: буфер 383 байта в момент ошибки, 22 случая).
+  assert.equal(classifySseLine(`data: {"candidates":[{"content":{"parts":[{"text":""}]}}]}`), "unknown", "пустой текст — не контент");
+  assert.equal(classifySseLine(`data: {"candidates":[{"content":{"parts":[]}}]}`), "unknown", "без частей — не контент");
+  assert.equal(classifySseLine(`data: {"candidates":[{"content":{"parts":[{"text":"   "}]}}]}`), "unknown", "одни пробелы — не контент");
+  assert.equal(
+    classifySseLine(`data: {"candidates":[{"content":{"parts":[{"functionCall":{"name":"read","args":{}}}]}}]}`),
+    "content",
+    "вызов инструмента — настоящий вывод",
+  );
+  assert.equal(classifySseLine(`data: {"candidates":[{"finishReason":"STOP"}]}`), "content", "финал без текста — тоже ответ");
   assert.equal(classifySseLine("data: {\"candidates\":[{\"cont"), "unknown", "недописанный JSON — ждём продолжения");
 }
 
@@ -169,6 +180,22 @@ const until = async (predicate: () => boolean, timeoutMs = 2_000): Promise<void>
   const second = createSseSniffer();
   assert.equal(second.feed(Buffer.from(cut.slice(0, half))), "unknown");
   assert.equal(second.feed(Buffer.from(cut.slice(half))), "error", "ошибка видна после склейки");
+}
+
+/* ── 4b. Пустая заготовка, затем 503 → всё равно повтор ─────────────────── */
+
+{
+  const EMPTY_CHUNK = `data: {"candidates":[{"content":{"parts":[{"text":""}]}}]}\n\n`;
+  const target = makeTarget([{ chunks: [EMPTY_CHUNK, ERROR_CHUNK] }, { chunks: [CONTENT_CHUNK] }]);
+  const config = makeConfig();
+  const layer = withInBandOverloadRetry(target, config);
+  const rec = makeReceiver();
+
+  layer.dispatch({ origin: "https://generativelanguage.googleapis.com", path: "/x:streamGenerateContent" }, rec);
+  await until(() => rec.ended);
+
+  assert.equal(target.attempts, 2, "пустой чанк не считается началом ответа — повтор возможен");
+  assert.equal(rec.text(), CONTENT_CHUNK, "пи получил только настоящий ответ");
 }
 
 /* ── 5. Ошибка до контента → повтор → успешный стрим ─────────────────────── */
