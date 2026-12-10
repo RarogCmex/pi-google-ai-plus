@@ -294,11 +294,11 @@ export type RotationPick =
  * транспортного повтора, а между кругами — ожидание кулдауна. Без потолка пул
  * из десятков ключей превращал один запрос пользователя в минуты ротации
  * (живой замер 2026-11-27: 86 ключей → 174 попытки и ~30 с только на ожидании
- * кулдауна, а с транспортными повторами — в десятки минут). Восемь попыток
- * хватает, чтобы обойти несколько исчерпанных проектов, и при этом отказ пи
- * приходит за секунды, а не за минуты.
+ * кулдауна, а с транспортными повторами — в десятки минут). 32 попытки —
+ * компромисс по прямому требованию владельца (2026-12-10): обход нескольких
+ * исчерпанных проектов и  transient-перегрузки, но всё ещё не минуты на отказ.
  */
-export const DEFAULT_MAX_ROTATION_ATTEMPTS = 8;
+export const DEFAULT_MAX_ROTATION_ATTEMPTS = 32;
 /** Верхняя граница `GOOGLE_ROTATION_MAX_ATTEMPTS`: потолок потолка. */
 export const MAX_ROTATION_ATTEMPTS_LIMIT = 64;
 
@@ -313,7 +313,7 @@ export const MAX_ROTATION_ATTEMPTS_LIMIT = 64;
  */
 export const BILLING_COOLDOWN_MS = 6 * 60 * 60 * 1000;
 
-/** Разбор `GOOGLE_ROTATION_MAX_ATTEMPTS`: положительное целое 1..64, дефолт 8. */
+/** Разбор `GOOGLE_ROTATION_MAX_ATTEMPTS`: положительное целое 1..64, дефолт 32. */
 export function parseMaxRotationAttempts(raw: string | undefined): number {
   if (raw === undefined || raw.trim() === "") return DEFAULT_MAX_ROTATION_ATTEMPTS;
   const value = Number(raw);

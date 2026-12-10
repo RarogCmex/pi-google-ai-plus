@@ -458,7 +458,8 @@ function makeRotation(opts: {
 // попытки; теперь — не больше MAX попыток на запрос.
 {
   const exhausted: Array<{ attempts: number; status: number }> = [];
-  const pool = Array.from({ length: 20 }, (_, i) => `AIzaSyFAKEpool${i}`);
+  // 41 ключ: потолок 32 не замыкает круг, поэтому не нужны ожидания кулдауна.
+  const pool = Array.from({ length: 40 }, (_, i) => `AIzaSyFAKEpool${i}`);
   const { target, rotation } = makeRotation({
     poolKeys: pool,
     respond: () => ({ status: 429, headers: { "retry-after-ms": "5" }, body: '{"error":{"code":429,"message":"Quota exceeded for metric: generate_content_free_tier_requests, limit: 20"}}' }),
@@ -466,8 +467,8 @@ function makeRotation(opts: {
   });
   const handler = makeReceiver();
   rotation.dispatch({ origin: "https://generativelanguage.googleapis.com", path: "/v1beta/models/gemini-4-hydrogen:streamGenerateContent", headers: { authorization: "Bearer AIzaSyFAKEpi" }, body: "{}" }, handler);
-  await flush(40);
-  assert.equal(target.attempts.length, DEFAULT_MAX_ROTATION_ATTEMPTS, "попыток — ровно потолок, а не два круга по 21 ключу");
+  for (let i = 0; i < 60 && exhausted.length === 0; i++) await flush(20);
+  assert.equal(target.attempts.length, DEFAULT_MAX_ROTATION_ATTEMPTS, "попыток — ровно потолок, а не обход всего пула");
   assert.deepEqual(exhausted, [{ attempts: DEFAULT_MAX_ROTATION_ATTEMPTS, status: 429 }]);
   assert.equal(handler.rec.status, 429, "пи получает настоящий 429");
 

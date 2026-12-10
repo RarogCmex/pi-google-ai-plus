@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- **Потолок попыток ротации ключей поднят с 8 до 32** на один запрос
+  (`DEFAULT_MAX_ROTATION_ATTEMPTS`; ручка `GOOGLE_ROTATION_MAX_ATTEMPTS=1..64`
+  осталась). Живой упор — `rotationExhausted` «key rotation stopped after 8
+  attempts» при живом пуле: 8 попыток отдавали 429 пи слишком рано. Тесты
+  (`keys.test.ts`, `rotation.test.ts`) и README синхронны.
+
 - **Анализ живого рана 2026-12-09 (08:29–13:23 UTC, журнал транспорта).** Две
   находки, обе — поведение, а не косметика:
   - `inband-overload` (повтор до контента) не сработал **ни разу**, при 68

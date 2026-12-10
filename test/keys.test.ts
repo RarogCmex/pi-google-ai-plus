@@ -339,18 +339,18 @@ function keys(pick: RotationPick): string | undefined {
 // пула не помогает, но стоит минуты (каждая попытка — до 4 транспортных
 // повторов, плюс ожидание кулдауна). Замер 2026-11-27: 86 ключей → 174 попытки.
 {
-  assert.equal(DEFAULT_MAX_ROTATION_ATTEMPTS, 8);
-  assert.equal(parseMaxRotationAttempts(undefined), 8);
-  assert.equal(parseMaxRotationAttempts(""), 8);
-  assert.equal(parseMaxRotationAttempts("   "), 8);
-  assert.equal(parseMaxRotationAttempts("abc"), 8);
+  assert.equal(DEFAULT_MAX_ROTATION_ATTEMPTS, 32);
+  assert.equal(parseMaxRotationAttempts(undefined), 32);
+  assert.equal(parseMaxRotationAttempts(""), 32);
+  assert.equal(parseMaxRotationAttempts("   "), 32);
+  assert.equal(parseMaxRotationAttempts("abc"), 32);
   assert.equal(parseMaxRotationAttempts("3"), 3);
   assert.equal(parseMaxRotationAttempts("0"), 1, "ниже пола — 1");
   assert.equal(parseMaxRotationAttempts("-5"), 1);
   assert.equal(parseMaxRotationAttempts("999"), MAX_ROTATION_ATTEMPTS_LIMIT, "выше потолка — потолок");
 
   const r = new KeyRotator({ random: () => 0 });
-  r.setPool(Array.from({ length: 20 }, (_, i) => `AIzaSyFAKEk${i}`));
+  r.setPool(Array.from({ length: 40 }, (_, i) => `AIzaSyFAKEk${i}`));
   const req = r.beginRequest("AIzaSyFAKEpi", 0);
   const seen: string[] = [];
   let t = 0;
@@ -364,7 +364,7 @@ function keys(pick: RotationPick): string | undefined {
     seen.push(pick.key);
     r.markRateLimited(pick.key, 1_000, t);
   }
-  assert.equal(seen.length, DEFAULT_MAX_ROTATION_ATTEMPTS, "столько попыток — и отказ, а не обход всех 21 ключей");
+  assert.equal(seen.length, DEFAULT_MAX_ROTATION_ATTEMPTS, "столько попыток — и отказ, а не обход всех 41 ключа");
   assert.equal(new Set(seen).size, seen.length, "каждая попытка — новый ключ, без ожидания кулдауна");
 
   // Явный потолок: на том же пуле — ровно столько, сколько задано.
