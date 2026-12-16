@@ -33,6 +33,12 @@ import {
   type TransportRetryConfig as CoreTransportRetryConfig,
   type UndiciModuleLike,
 } from "@rarogcmex/pi-egress-core";
+import {
+  extractHeaderKey,
+  findRequestId as coreFindRequestId,
+  parseRetryAfterMs,
+  withHeaderKey,
+} from "@rarogcmex/pi-keys-core";
 import { KeyRotator, maskKey, BILLING_COOLDOWN_MS, type RotationPick, type RotationRequest } from "./keys.ts";
 import { t } from "./i18n.ts";
 import {
@@ -82,29 +88,8 @@ export interface NimDiagnostic {
 
 const REQUEST_ID_HEADERS = ["x-request-id", "x-goog-request-id", "x-cloud-trace-context"];
 
-function parseRetryAfterMs(headers: Record<string, string>, now: number): number | undefined {
-  const ms = headers["retry-after-ms"];
-  if (ms !== undefined) {
-    const value = Number.parseFloat(ms);
-    if (Number.isFinite(value) && value >= 0) return value;
-  }
-  const raw = headers["retry-after"];
-  if (raw === undefined) return undefined;
-  const seconds = Number.parseFloat(raw);
-  if (!Number.isNaN(seconds)) return Math.max(0, Math.round(seconds * 1000));
-  const date = Date.parse(raw);
-  if (!Number.isNaN(date)) return Math.max(0, date - now);
-  return undefined;
-}
-
 function findRequestId(headers: Record<string, string>): string | undefined {
-  for (const name of REQUEST_ID_HEADERS) {
-    if (headers[name]) return headers[name];
-  }
-  for (const [key, value] of Object.entries(headers)) {
-    if (/request-?id$/i.test(key)) return value;
-  }
-  return undefined;
+  return coreFindRequestId(headers, REQUEST_ID_HEADERS);
 }
 
 /** Диагностика ответов 429 и 5xx: задержка повтора и идентификатор запроса. */
@@ -179,60 +164,11 @@ export const MIN_ROTATION_COOLDOWN_MS = 2_000;
  * `Authorization: Bearer …` читается как резервная форма.
  */
 export function extractApiKey(headers: unknown): string | undefined {
-  const record = headersToRecord(headers);
-  const direct = record["x-goog-api-key"]?.trim();
-  if (direct) return direct;
-  const auth = record.authorization;
-  if (!auth) return undefined;
-  const match = /^Bearer\s+(.+)$/i.exec(auth.trim());
-  const key = match?.[1]?.trim();
-  return key ? key : undefined;
+  return extractHeaderKey(headers, "x-goog-api-key", { fallbackBearer: true });
 }
 
-/**
- * Ставит ключ в `x-goog-api-key` (форма `@google/genai`), сохраняя форму
- * заголовков (плоский массив ундичи или объект) и снимая `authorization`.
- */
 export function withApiKey(headers: unknown, key: string): unknown {
-  const HEADER = "x-goog-api-key";
-  const isKeyHeader = (name: string): boolean => {
-    const lower = name.toLowerCase();
-    return lower === HEADER || lower === "authorization";
-  };
-  if (Array.isArray(headers)) {
-    const out: unknown[] = [];
-    let replaced = false;
-    for (let i = 0; i + 1 < headers.length; i += 2) {
-      const name = headers[i];
-      if (typeof name === "string" && isKeyHeader(name)) {
-        if (!replaced) {
-          out.push(HEADER, key);
-          replaced = true;
-        }
-      } else {
-        out.push(name, headers[i + 1]);
-      }
-    }
-    if (!replaced) out.push(HEADER, key);
-    return out;
-  }
-  if (headers && typeof headers === "object") {
-    const out: Record<string, unknown> = {};
-    let replaced = false;
-    for (const [name, entry] of Object.entries(headers as Record<string, unknown>)) {
-      if (isKeyHeader(name)) {
-        if (!replaced) {
-          out[HEADER] = key;
-          replaced = true;
-        }
-      } else {
-        out[name] = entry;
-      }
-    }
-    if (!replaced) out[HEADER] = key;
-    return out;
-  }
-  return { [HEADER]: key };
+  return withHeaderKey(headers, "x-goog-api-key", key, { stripHeaders: ["authorization"] });
 }
 
 /** Подсказка паузы из JSON-тела Google: `details[].retryDelay: "7s"`. */

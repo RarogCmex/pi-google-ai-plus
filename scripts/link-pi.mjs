@@ -24,6 +24,7 @@ import { fileURLToPath } from "node:url";
 
 const PI_PKG = "@earendil-works/pi-coding-agent";
 const EGRESS_CORE_PKG = "@rarogcmex/pi-egress-core";
+const KEYS_CORE_PKG = "@rarogcmex/pi-keys-core";
 
 /**
  * [link name under node_modules, path under PI_ROOT]
@@ -125,40 +126,43 @@ for (const [name, rel] of LINKS) {
   linked++;
 }
 
-function isEgressCoreDir(dir) {
+function isBuiltCoreDir(dir, pkgName) {
   const pkgPath = join(dir, "package.json");
   if (!existsSync(pkgPath) || !existsSync(join(dir, "dist", "index.js"))) return false;
   try {
-    return JSON.parse(readFileSync(pkgPath, "utf8"))?.name === EGRESS_CORE_PKG;
+    return JSON.parse(readFileSync(pkgPath, "utf8"))?.name === pkgName;
   } catch {
     return false;
   }
 }
 
-if (process.env.PI_EGRESS_CORE_ROOT && !isEgressCoreDir(process.env.PI_EGRESS_CORE_ROOT)) {
-  console.error(
-    `link-pi: PI_EGRESS_CORE_ROOT=${process.env.PI_EGRESS_CORE_ROOT} is not a built ${EGRESS_CORE_PKG} checkout.`,
-  );
-  process.exit(1);
+function linkOptionalCore(pkgName, repoName, envVar) {
+  if (process.env[envVar] && !isBuiltCoreDir(process.env[envVar], pkgName)) {
+    console.error(`link-pi: ${envVar}=${process.env[envVar]} is not a built ${pkgName} checkout.`);
+    process.exit(1);
+  }
+  const found = process.env[envVar]
+    ? [process.env[envVar]]
+    : [
+        resolve(repoRoot, "..", repoName),
+        resolve(repoRoot, "..", "..", repoName, "feat-pi-keys-core"),
+        resolve(repoRoot, "..", "..", "..", "worktrees", repoName, "feat-pi-keys-core"),
+        resolve(repoRoot, "..", "..", repoName),
+        resolve(repoRoot, "..", "..", "..", repoName),
+      ].filter((d) => isBuiltCoreDir(d, pkgName));
+  if (found.length > 0) {
+    const target = found[0];
+    const dest = join(nodeModules, pkgName);
+    mkdirSync(dirname(dest), { recursive: true });
+    rmSync(dest, { recursive: true, force: true });
+    symlinkSync(target, dest, "junction");
+    console.log(`link-pi: ${pkgName} -> ${target}`);
+    linked++;
+  }
 }
 
-const coreCandidates = process.env.PI_EGRESS_CORE_ROOT
-  ? [process.env.PI_EGRESS_CORE_ROOT]
-  : [
-      resolve(repoRoot, "..", "pi-egress-core"),
-      resolve(repoRoot, "..", "..", "pi-egress-core"),
-      resolve(repoRoot, "..", "..", "..", "pi-egress-core"),
-    ].filter(isEgressCoreDir);
-
-if (coreCandidates.length > 0) {
-  const target = coreCandidates[0];
-  const dest = join(nodeModules, EGRESS_CORE_PKG);
-  mkdirSync(dirname(dest), { recursive: true });
-  rmSync(dest, { recursive: true, force: true });
-  symlinkSync(target, dest, "junction");
-  console.log(`link-pi: ${EGRESS_CORE_PKG} -> ${target}`);
-  linked++;
-}
+linkOptionalCore(EGRESS_CORE_PKG, "pi-egress-core", "PI_EGRESS_CORE_ROOT");
+linkOptionalCore(KEYS_CORE_PKG, "pi-keys-core", "PI_KEYS_CORE_ROOT");
 
 if (linked === 0) {
   console.error("link-pi: nothing to link.");

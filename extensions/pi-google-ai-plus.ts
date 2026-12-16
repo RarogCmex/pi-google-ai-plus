@@ -1653,7 +1653,10 @@ export default function piGoogleAiPlus(pi: ExtensionAPI): void {
           const outcomeByResolved = new Map<string, KeyAuthOutcome>();
           for (const [key, probe] of results) outcomeByResolved.set(key, probe.outcome);
           const entries: KeyCleanupEntry[] = parsed.keys.map((rawEntry) => {
-            const resolved = rawEntry.startsWith("AIzaSyFAKE") ? rawEntry : interpolateEnvValue(rawEntry, process.env);
+            const isLiteral =
+              !rawEntry.startsWith("$") &&
+              (rawEntry.startsWith("AIza") || rawEntry.startsWith("AQ."));
+            const resolved = isLiteral ? rawEntry : interpolateEnvValue(rawEntry, process.env);
             return { raw: rawEntry, probeKey: resolved, outcome: resolved ? outcomeByResolved.get(resolved) : undefined };
           });
           const plan = planKeyCleanup(entries);
