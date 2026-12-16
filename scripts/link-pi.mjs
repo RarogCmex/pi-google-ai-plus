@@ -26,25 +26,11 @@ const PI_PKG = "@earendil-works/pi-coding-agent";
 const EGRESS_CORE_PKG = "@rarogcmex/pi-egress-core";
 const KEYS_CORE_PKG = "@rarogcmex/pi-keys-core";
 
-/**
- * [link name under node_modules, path under PI_ROOT]
- *
- * `undici` is linked to **pi's own copy**, not installed from the registry. The
- * extension resolves pi's undici at runtime on purpose — installing a global
- * dispatcher only affects pi's fetch if it is the same module instance pi loaded.
- * `resolvePiUndici()` derives its require base from `process.argv[1]`, which under
- * pi is pi's entry point but under a directly-run test is the test file itself, so
- * the tests resolve undici by walking up from this repository. Without a link here
- * they find nothing on a fresh clone; with an `npm install`ed copy they would find
- * a *different* undici than pi uses, which is worse — the test would exercise the
- * wrong module object and still pass.
- */
 const LINKS = [
   [PI_PKG, PI_PKG],
   ["undici", `${PI_PKG}/node_modules/undici`],
 ];
 
-/** First `pi` on PATH, resolved through symlinks; undefined when absent. */
 function piBinDir() {
   const exts = process.platform === "win32" ? [".cmd", ".ps1", ".exe", ""] : [""];
   for (const dir of (process.env.PATH ?? "").split(delimiter)) {
@@ -63,7 +49,6 @@ function piBinDir() {
   return undefined;
 }
 
-/** Where a global pi install's node_modules may live, in probe order. */
 function candidates() {
   const out = [];
   try {
@@ -74,8 +59,6 @@ function candidates() {
   }
   out.push(join(homedir(), ".local", "lib", "node_modules"));
   out.push("/usr/local/lib/node_modules");
-  // Whatever directory the `pi` executable really lives in, walked up to its
-  // node_modules. Covers nvm, pnpm, Volta and custom prefixes.
   const binDir = piBinDir();
   if (binDir) {
     out.push(resolve(binDir, "..", "lib", "node_modules"));
@@ -84,8 +67,6 @@ function candidates() {
   return out.filter((dir) => dir && existsSync(join(dir, PI_PKG, "package.json")));
 }
 
-// An explicit PI_ROOT is a request, not a hint: fail loudly if it is wrong
-// rather than silently linking a different install.
 if (process.env.PI_ROOT && !existsSync(join(process.env.PI_ROOT, PI_PKG, "package.json"))) {
   console.error(
     `link-pi: PI_ROOT=${process.env.PI_ROOT} has no ${PI_PKG}/package.json.\n` +
@@ -145,8 +126,6 @@ function linkOptionalCore(pkgName, repoName, envVar) {
     ? [process.env[envVar]]
     : [
         resolve(repoRoot, "..", repoName),
-        resolve(repoRoot, "..", "..", repoName, "feat-pi-keys-core"),
-        resolve(repoRoot, "..", "..", "..", "worktrees", repoName, "feat-pi-keys-core"),
         resolve(repoRoot, "..", "..", repoName),
         resolve(repoRoot, "..", "..", "..", repoName),
       ].filter((d) => isBuiltCoreDir(d, pkgName));

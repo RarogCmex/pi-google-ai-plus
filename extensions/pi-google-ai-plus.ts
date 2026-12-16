@@ -53,7 +53,7 @@ import {
 import { type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { agentFile, applyFiles, contextFilePath, loadState, rollbackFiles, writeDiscovered, modelsJsonPath, stateFilePath } from "./store.ts";
 import { parseModelsResponse, classifyDiscovery, isAddableFamily, isChatModel } from "./discovery.ts";
-import { KeyPool, KeyRotator, maskKey, BILLING_COOLDOWN_MS, DEFAULT_KEYS_FILE_NAME, interpolateEnvValue, parseKeysFileContent, parseMaxRotationAttempts } from "./keys.ts";
+import { KeyPool, KeyRotator, maskKey, BILLING_COOLDOWN_MS, DEFAULT_KEYS_FILE_NAME, parseKeysFileContent, parseMaxRotationAttempts, resolveRawKeyEntries } from "./keys.ts";
 import {
   DEFAULT_RESERVE_TOKENS,
   MAX_CONTEXT_LIMIT,
@@ -82,6 +82,7 @@ import {
   type ProxyProbeResultRow,
 } from "./proxy-pool.ts";
 import {
+  GOOGLE_KEY_PREFIXES,
   classifyKeyAuthProbe,
   classifyKeyProbeStatus,
   keyCheckSummaryParams,
@@ -1652,13 +1653,12 @@ export default function piGoogleAiPlus(pi: ExtensionAPI): void {
           }
           const outcomeByResolved = new Map<string, KeyAuthOutcome>();
           for (const [key, probe] of results) outcomeByResolved.set(key, probe.outcome);
-          const entries: KeyCleanupEntry[] = parsed.keys.map((rawEntry) => {
-            const isLiteral =
-              !rawEntry.startsWith("$") &&
-              (rawEntry.startsWith("AIza") || rawEntry.startsWith("AQ."));
-            const resolved = isLiteral ? rawEntry : interpolateEnvValue(rawEntry, process.env);
-            return { raw: rawEntry, probeKey: resolved, outcome: resolved ? outcomeByResolved.get(resolved) : undefined };
-          });
+          const entries: KeyCleanupEntry[] = resolveRawKeyEntries(parsed.keys, process.env, {
+            literalPrefixes: GOOGLE_KEY_PREFIXES,
+          }).map((entry) => ({
+            ...entry,
+            outcome: entry.probeKey ? outcomeByResolved.get(entry.probeKey) : undefined,
+          }));
           const plan = planKeyCleanup(entries);
           // Гварды проверяем ДО записи: отказ — файл не трогаем.
           if (plan.refusal === "too-many-dead") {

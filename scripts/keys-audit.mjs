@@ -16,6 +16,7 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { runKeysAuditCli } from "@rarogcmex/pi-keys-core";
 import { DEFAULT_KEYS_FILE_NAME } from "../extensions/keys.ts";
+import { maskProxy } from "../extensions/proxy-pool.ts";
 import { GOOGLE_KEY_PREFIXES, classifyKeyAuthProbe } from "../extensions/key-check.ts";
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -39,10 +40,10 @@ function makeDispatcher(ctx) {
     }
   }
   if (!href) {
-    console.log("Прокси: нет (прямой выход; в блокирующем регионе Google ответит гео-блоком)");
+    console.log("Proxy: none (direct egress)");
     return undefined;
   }
-  console.log(`Прокси: ${String(href).replace(/\/\/[^@]*@/, "//***@")}`);
+  console.log(`Proxy: ${maskProxy(String(href))}`);
   return new undici.ProxyAgent(href);
 }
 
@@ -54,9 +55,9 @@ const exitCode = await runKeysAuditCli(process.argv.slice(2), {
   setup(ctx) {
     const dispatcher = makeDispatcher(ctx);
     return {
-      probeDescription: "GET /v1beta/models?pageSize=1 — list-метод, генерации нет, квота не тратится",
+      probeDescription: "GET /v1beta/models?pageSize=1 (zero generation)",
       oracleDescription:
-        "400 «API key not valid»/403/401 = мёртв (подтверждается повтором); 200/429 = жив; остальное — не определено",
+        "400 API key not valid / 403 / 401 = dead (confirmed twice); 200/429 = alive; other = unknown",
       reportMeta: { probe: `${GOOGLE_ORIGIN}/v1beta/models?pageSize=1` },
       async probeKey(key) {
         try {
