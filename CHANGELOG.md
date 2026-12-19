@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+- **Gemini Helium: поддержка модели.** GA 2026-12-18, free tier есть (вход и
+  выход free of charge) — в отличие от `gemini-4-neon/carbon`, поэтому в
+  `dead-models.ts` его нет. Встроенный каталог pi 1.6.1 helium ещё не знает,
+  поэтому карточки легли в `overrides/models.json` (`gemini-helium` и алиас
+  `gemini-4-helium`): 1M контекст, 64K выход, пять уровней thinking (`minimal` —
+  добавка Helium), цены 1.5/7.5, cacheRead 0.075. `ADDABLE_FAMILY` в
+  `discovery.ts` знает `helium` и элементные имена без номера версии.
+  `test/overrides-schema.test.ts` теперь запрещает не «свои карточки» вообще, а
+  **затенение встроенных** (id своих карточек ≠ id каталога pi).
+  Пробы 2026-12-19: `200` на `generateContent` для обоих id (оба отдают
+  `modelVersion: gemini-helium`), живой `pi -p --model gemini-helium` → `PONG`.
+  Разбор — `research/07-gemini-helium-2026-12-19.md`.
+
 - **Потолок попыток ротации ключей поднят с 8 до 32** на один запрос
   (`DEFAULT_MAX_ROTATION_ATTEMPTS`; ручка `GOOGLE_ROTATION_MAX_ATTEMPTS=1..64`
   осталась). Живой упор — `rotationExhausted` «key rotation stopped after 8

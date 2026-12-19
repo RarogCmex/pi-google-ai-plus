@@ -105,8 +105,11 @@ export function isChatModel(id: string, methods?: string[]): boolean {
  * добавляются — «три состояния» вместо догадки.
  */
 const ADDABLE_FAMILY = [
-  /^gemini-\d+(\.\d+)?-(flash|pro|lite|omni|hydrogen|neon|carbon|argon)/i,
+  /^gemini-\d+(\.\d+)?-(flash|pro|lite|omni|hydrogen|neon|carbon|argon|helium)/i,
   /^gemini-(flash|pro|lite|omni)-/i,
+  // Элементные кодовые имена без номера версии (`gemini-helium` — канонический
+  // id, `gemini-4-helium` — его живой алиас; оба 200 на free tier, 2026-12-19).
+  /^gemini-(helium|hydrogen|neon|carbon|argon)$/i,
   /^gemma-/i,
 ];
 

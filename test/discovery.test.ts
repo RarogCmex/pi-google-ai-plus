@@ -87,7 +87,7 @@ import { parseModelsResponse, isChatModel, isAddableFamily, classifyDiscovery, t
 
 // 2b. isAddableFamily: карточку пишем только известным семействам.
 {
-  const addable = ["gemini-3.1-flash-lite-preview", "gemini-4-hydrogen", "gemini-omni-1.2-flash", "gemini-flash-latest", "gemma-4-31b-it"];
+  const addable = ["gemini-3.1-flash-lite-preview", "gemini-4-hydrogen", "gemini-omni-1.2-flash", "gemini-flash-latest", "gemma-4-31b-it", "gemini-helium", "gemini-4-helium"];
   for (const id of addable) assert.equal(isAddableFamily(id), true, `должно добавляться: ${id}`);
   // Живые и чат-подобные, но карточку вслепую писать нельзя.
   const candidates = ["antigravity-preview-latest", "gemini-decision-1", "custom-agent-preview"];
