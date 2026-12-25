@@ -233,12 +233,15 @@ SSE-ответа до первого смыслового чанка. Ошибк
   system instruction и tool calling. Живой замер (payload capture, весь каталог ×
   все уровни) не нашёл формы, которую Google отвергает, поэтому хука
   трансформации нет — и `test/entry-wire.test.ts` краснеет, если кто-то его добавит.
-* **не держит своих карточек в `models` на то, что уже есть в pi.** Каталог
-  pi 1.6.1 несёт `gemini-4-hydrogen/neon/carbon/argon` с `thinkingLevelMap` и
-  ценами; своя карточка на тот же id молча затеняет встроенную
-  (`test/overrides-schema.test.ts` краснеет на затенении). Карточки в
-  `overrides/models.json` есть ровно там, где pi отстал от Google:
-  `gemini-helium` и алиас `gemini-4-helium` (GA 2026-12-18, `research/07`).
+* **не держит своих карточек в `models` вообще.** Каталог ведёт pi: 1.11.0
+  несёт `gemini-4-hydrogen/neon/carbon/argon` и `gemini-helium` с
+  `thinkingLevelMap`, ценами и `compat`. Своя карточка на id, который pi знает,
+  молча затеняет встроенную (`test/overrides-schema.test.ts` краснеет), а
+  запись `models` собирается из своего определения — `compat` встроенной в неё
+  не наследуется, и helium без него уезжает на `thinkingBudget` (`research/08`).
+  Новые id приходят через `discover`; живой алиас — второе имя того же
+  эндпоинта (`gemini-4-helium` отвечает `modelVersion: gemini-helium`) —
+  карточку не получает вовсе: `discovery` знает такие id как `KNOWN_ALIASES`.
 * **не фильтрует модели из выбора.** Недоступные на free tier перечислены в
   `extensions/dead-models.ts` — справочные данные для `discover` и скриптов;
   предупреждений при выборе нет: на платном тарифе те же id работают
@@ -263,7 +266,8 @@ SSE-ответа до первого смыслового чанка. Ошибк
 | Модель | Наблюдение | Статус |
 |---|---|---|
 | `gemini-4-hydrogen` | `200` на части ключей, `429 limit: 20` на выбранных, `503` при пике | **free tier есть** |
-| `gemini-helium`, `gemini-4-helium` (алиас) | `200`, `modelVersion: gemini-helium` (2026-12-19) | **free tier есть** |
+| `gemini-helium` | `200`, `modelVersion: gemini-helium` (2026-12-19) | **free tier есть** |
+| `gemini-4-helium` | живой алиас предыдущей (тот же `modelVersion`), второе имя того же эндпоинта | free tier есть, своей карточки не держим (`research/08`) |
 | `gemini-4-neon` | `429 limit: 0` на всех восьми проверенных ключах | **только платный tier** |
 | `gemini-4-carbon`, `gemini-4-argon` | `429 limit: 0` (выборочно в `gemini4.json`, 2026-11-21) | **только платный tier** |
 | `gemini-3.5-flash-lite`, `gemini-flash-lite-latest` | `200` | free tier есть |
@@ -316,6 +320,7 @@ npm run proxies:audit          # ревизия пула выходов (keyless
 | 2026-11-27 | пул из 86 ключей (62 `AIza…` + 24 `AQ.…`) принят; живой `pi --model gemini-4-hydrogen -p …` → `PONG` с первой попытки | `pi -p` + debug-лог |
 | 2026-11-27 | потолок попыток: 86 ключей × массовый 429 → 174 попытки / ~30 с ожидания до правки, 8 попыток / ~0 с после | офлайн-симуляция `RotationRequest` + `test/rotation.test.ts` |
 | 2026-12-19 | Gemini Helium добавлен: `200` на `generateContent` для `gemini-helium` и `gemini-4-helium` (оба `modelVersion: gemini-helium`), карточки в `overrides/models.json`, `pi -p --model gemini-helium` → `PONG` | `npm run discover` + проба + живой `pi` (`research/07`) |
+| 2026-12-25 | pi 1.11.0 встроила `gemini-helium`: своя карточка затеняла встроенную и теряла её `compat` (без него — `budget`, без tool call id, без strict); карточки удалены целиком (алиас — тоже), алиас отдан обнаружению как `KNOWN_ALIASES`, живые `models.json` и context-файл вычищены | чтение `pi-ai/dist` + `test/overrides-schema.test.ts` + `npm run check` (`research/08`) |
 
 ## Структура
 

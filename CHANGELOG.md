@@ -2,6 +2,40 @@
 
 ## Unreleased
 
+- **Gemini Helium ведёт pi: своих карточек в каталоге больше нет.**
+  pi 1.11.0 встроила `gemini-helium` (окно 1M, выход 64K, пять уровней
+  thinking, цены 1.5/7.5 — те же числа, что мы держали) и добавила ему `compat`
+  (`thinkingConfig: level`, `requiresToolCallId`, `supportsStrictMode`). Наша
+  карточка на этот id стала **затенением** встроенной, а запись `models` пи
+  собирает из своего определения (`modelFromJson` берёт у встроенной только
+  `api`/`baseUrl`) — `compat` встроенной в неё не наследуется. Измерено
+  2026-12-25 на pi 1.11.0: та же карточка без `compat` даёт `thinkingBudget`
+  вместо `thinkingLevel`, не отправляет `functionCall.id` и выключает
+  strict-схемы инструментов — тихо другое поведение того же эндпоинта.
+  `overrides/models.json` пуст: удалены обе карточки, включая алиас
+  `gemini-4-helium`. Алиас живой, но это второе имя того же эндпоинта
+  (`modelVersion: gemini-helium`), и второй id в каталоге ничего не покупал.
+  Разбор — `research/08-pi-native-helium-2026-12-25.md`.
+
+- **Обнаружение больше не предлагает алиас как новую модель.**
+  `classifyDiscovery` знает `KNOWN_ALIASES` (`gemini-4-helium`); иначе `discover`
+  записал бы голую `{id}`, а она заменила бы полноценную карточку дефолтами pi
+  (`128k`/`16384`, без `thinkingLevelMap`, без `compat`) — то есть тихо ухудшила
+  бы каталог. `scripts/discover-models.mjs` теперь считает известными и id из
+  `overrides/models.json` и `<agentDir>/models.json` — тот же набор, что у
+  команды `/google-ai-plus discover` через живой реестр (раньше скрипт смотрел
+  только в файл каталога pi). Тесты: `test/discovery.test.ts` (алиас не «новый»,
+  даже при пустом `baseIds`).
+
+- **Свои записи вычищены из живых файлов.** Из `<agentDir>/models.json` ушли
+  запись `gemini-4-helium` и её `modelOverrides` (prune по леджеру владения —
+  тот же механизм, что и при любом удалении из оверрайд-файла); список моделей
+  в `google-ai-plus-context.json` пересобран по каталогу pi (26 → 25).
+  `test/overrides-schema.test.ts` теперь стережёт пустоту файла (ноль своих
+  карточек, ноль `modelOverrides`), а на что мы опираемся — встроенная
+  `gemini-helium` с `compat` — проверяет через код адаптера пи
+  (`dist/api/google-shared.js`): `thinkingLevel` + tool call id + strict-схемы.
+
 - **Gemini Helium: поддержка модели.** GA 2026-12-18, free tier есть (вход и
   выход free of charge) — в отличие от `gemini-4-neon/carbon`, поэтому в
   `dead-models.ts` его нет. Встроенный каталог pi 1.6.1 helium ещё не знает,

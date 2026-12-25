@@ -87,6 +87,8 @@ import { parseModelsResponse, isChatModel, isAddableFamily, classifyDiscovery, t
 
 // 2b. isAddableFamily: карточку пишем только известным семействам.
 {
+  // `gemini-4-helium` лексически в семействе (это проверка шаблонов, не политика) —
+  // добавлять его всё равно нельзя: он алиас, см. 3b и KNOWN_ALIASES.
   const addable = ["gemini-3.1-flash-lite-preview", "gemini-4-hydrogen", "gemini-omni-1.2-flash", "gemini-flash-latest", "gemma-4-31b-it", "gemini-helium", "gemini-4-helium"];
   for (const id of addable) assert.equal(isAddableFamily(id), true, `должно добавляться: ${id}`);
   // Живые и чат-подобные, но карточку вслепую писать нельзя.
@@ -112,6 +114,28 @@ import { parseModelsResponse, isChatModel, isAddableFamily, classifyDiscovery, t
   assert.deepEqual([...summary.newChat].sort(), ["gemini-4-titan", "gemini-4-uranium"]);
   // neon в базе, но не пришёл в живом списке и не помечен мёртвым → подозреваемый
   assert.deepEqual(summary.missingKnown, ["gemini-4-neon"]);
+}
+
+// 3b. Алиас известной модели не «новый»: карточку ему не пишем и не добавляем.
+// Иначе обнаружение предложило бы голую `{id}` — она заменила бы полноценную
+// карточку дефолтами пи (research/08), а `gemini-4-helium` — не модель, а
+// второе имя `gemini-helium` (оба отдают `modelVersion: gemini-helium`).
+{
+  const live: LiveModel[] = [
+    { id: "gemini-helium", methods: [] }, // известен каталогом пи
+    { id: "gemini-4-helium", methods: [] }, // алиас того же эндпоинта
+    { id: "gemini-4-uranium", methods: [] }, // действительно новая модель
+  ];
+  // baseIds — как в бою: helium известен каталогом пи, алиаса в нём нет.
+  const summary = classifyDiscovery(live, { baseIds: ["gemini-helium"], deadIds: [] });
+  assert.deepEqual(summary.newChat, ["gemini-4-uranium"]);
+  // Фильтр алиаса не зависит от того, что передал вызывающий: пустой baseIds
+  // (скрипт со старым каталогом) добавляет helium, но не его алиас.
+  assert.deepEqual(classifyDiscovery(live, { baseIds: [], deadIds: [] }).newChat, ["gemini-helium", "gemini-4-uranium"]);
+  // В «живых чат-моделях» алиас остаётся: список отражает ответ Google, а не политику.
+  assert.deepEqual([...summary.chat].sort(), ["gemini-4-helium", "gemini-4-uranium", "gemini-helium"]);
+  // И в подозреваемых на пропажу он не попадает — его нет в baseIds.
+  assert.deepEqual(summary.missingKnown, []);
 }
 
 // 4. Известно-мёртвые не попадают в подозреваемые; мёртвые в живых не помечаются новыми.

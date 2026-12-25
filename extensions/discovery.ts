@@ -107,11 +107,23 @@ export function isChatModel(id: string, methods?: string[]): boolean {
 const ADDABLE_FAMILY = [
   /^gemini-\d+(\.\d+)?-(flash|pro|lite|omni|hydrogen|neon|carbon|argon|helium)/i,
   /^gemini-(flash|pro|lite|omni)-/i,
-  // Элементные кодовые имена без номера версии (`gemini-helium` — канонический
-  // id, `gemini-4-helium` — его живой алиас; оба 200 на free tier, 2026-12-19).
+  // Элементные кодовые имена без номера версии: так пишет Google с helium.
   /^gemini-(helium|hydrogen|neon|carbon|argon)$/i,
   /^gemma-/i,
 ];
+
+/**
+ * Живые алиасы известных моделей: тот же эндпоинт под другим именем. Карточку
+ * им не пишем и добавлять не даём. `gemini-4-helium` отвечает
+ * `modelVersion: gemini-helium` (research/07) — это не модель, а второе имя;
+ * собственная карточка на него жила в пакете до 2026-12-25 и стала вторым id
+ * того же эндпоинта, а голая `{id}` из обнаружения заменила бы полноценную
+ * карточку дефолтами пи (`128k`/`16384`, без `thinkingLevelMap`, без `compat` —
+ * research/08). Поэтому такие id считаются известными: не «новые» и не
+ * «кандидаты». Google уберёт алиас — запись просто перестанет встречаться в
+ * живом списке, ничего не сломается.
+ */
+const KNOWN_ALIASES = ["gemini-4-helium"];
 
 export function isAddableFamily(id: string): boolean {
   return ADDABLE_FAMILY.some((pattern) => pattern.test(id));
@@ -141,6 +153,9 @@ export interface KnownCatalog {
 export function classifyDiscovery(live: LiveModel[], known: KnownCatalog): DiscoverySummary {
   const base = new Set(known.baseIds);
   const dead = new Set(known.deadIds);
+  // Алиасы известны независимо от `baseIds`: вызывающие смотрят в разные
+  // каталоги (команда — в живой реестр, скрипт — в файл пи), а правило одно.
+  const aliases = new Set(KNOWN_ALIASES);
 
   const chat: string[] = [];
   const nonChat: string[] = [];
@@ -154,7 +169,7 @@ export function classifyDiscovery(live: LiveModel[], known: KnownCatalog): Disco
       continue;
     }
     chat.push(model.id);
-    if (!base.has(model.id) && !dead.has(model.id)) newChat.push(model.id);
+    if (!base.has(model.id) && !dead.has(model.id) && !aliases.has(model.id)) newChat.push(model.id);
   }
 
   const missingKnown: string[] = [];

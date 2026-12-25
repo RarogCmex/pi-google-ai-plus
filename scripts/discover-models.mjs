@@ -77,6 +77,30 @@ function builtInGoogleIds() {
 }
 
 /**
+ * Модели, которые уже есть у нас: своя часть каталога (`overrides/models.json`
+ * в пакете) и то, что уже лежит в `<agentDir>/models.json`. Без этого «known»
+ * у скрипта уже, чем у команды `/google-ai-plus discover` (та смотрит в живой
+ * реестр пи), и `--write` предлагал бы голые `{id}` для моделей, которые
+ * пользователь уже добавил. Голая запись заменяет полноценную карточку
+ * дефолтами пи (`128k`/`16384`, без `thinkingLevelMap`, без `compat` —
+ * research/08), то есть обнаружение тихо ухудшало бы каталог.
+ */
+function agentKnownIds() {
+  const files = [join(process.cwd(), "overrides", "models.json"), join(agentDir, "models.json")];
+  const ids = [];
+  for (const file of files) {
+    if (!existsSync(file)) continue;
+    try {
+      const models = JSON.parse(readFileSync(file, "utf8"))?.providers?.google?.models;
+      if (Array.isArray(models)) ids.push(...models.map((m) => m?.id).filter((id) => typeof id === "string" && id.length > 0));
+    } catch {
+      // битый файл — это забота применения оверрайдов, не обнаружения
+    }
+  }
+  return ids;
+}
+
+/**
  * Диспетчер: без прокси в блокирующем регионе Google отвечает
  * `400 User location is not supported`, и обнаружение невозможно. Берём первый
  * выход пула (как `keys-audit`), `--direct` отключает прокси осознанно.
@@ -121,7 +145,7 @@ if (res.status !== 200) {
 }
 
 const live = parseModelsResponse(JSON.parse(body));
-const known = builtInGoogleIds();
+const known = [...new Set([...builtInGoogleIds(), ...agentKnownIds()])];
 const summary = classifyDiscovery(
   live.map((m) => ({ ...m })),
   { baseIds: known, deadIds: [] },
@@ -132,7 +156,7 @@ if (JSON_OUT) {
   process.exit(0);
 }
 
-console.log(`Живых моделей: ${live.length}, известных встроенному каталогу: ${known.length}`);
+console.log(`Живых моделей: ${live.length}, известных (каталог пи + наши записи): ${known.length}`);
 console.log(`Чат-моделей: ${summary.chat.length}, не-чат отсеяно: ${summary.nonChat.length}`);
 const addable = summary.newChat.filter(isAddableFamily);
 const candidates = summary.newChat.filter((id) => !isAddableFamily(id));
